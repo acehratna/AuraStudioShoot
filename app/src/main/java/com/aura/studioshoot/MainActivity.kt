@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.aura.studioshoot.ui.CameraScreen
 import com.aura.studioshoot.ui.ProbeReportScreen
 
 class MainActivity : ComponentActivity() {
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AuraEntryScreen() {
     val context = LocalContext.current
+    var showProbe by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -49,12 +51,17 @@ private fun AuraEntryScreen() {
     }
 
     if (hasCameraPermission) {
-        ProbeReportScreen()
+        if (showProbe) {
+            ProbeReportScreen(onBack = { showProbe = false })
+        } else {
+            CameraScreen(onOpenProbe = { showProbe = true })
+        }
     } else {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .systemBarsPadding()
                 .padding(24.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -69,7 +76,7 @@ private fun AuraEntryScreen() {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Berikan izin kamera & mikrofon untuk membaca hardware.",
+                    text = "Berikan izin kamera & mikrofon untuk memulai.",
                     color = Color(0xFFE0E0E0),
                     fontSize = 14.sp
                 )
