@@ -1,6 +1,9 @@
 package com.aura.studioshoot.ui
 
 import android.content.Intent
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.os.Build
 import android.provider.MediaStore
 import android.view.TextureView
 import android.widget.Toast
@@ -40,11 +43,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.aura.studioshoot.camera.Camera2Controller
+import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.GridMode
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.VividColorConfig
+import com.aura.studioshoot.core.VividPreset
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -53,6 +59,7 @@ private val GlassBg = Color(0xAA101318)
 private val GlassBorder = Color(0x26FFFFFF)
 private val AuraCyan = Color(0xFF00E5FF)
 private val AuraAmber = Color(0xFFFFB300)
+private val AuraVivid = Color(0xFFFF5E7E)
 private val TextPrimary = Color(0xFFF3F6FA)
 private val TextMuted = Color(0xFF9EA7B3)
 
@@ -63,6 +70,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
+    var vividConfig by remember { mutableStateOf(VividColorConfig()) }
+    var showVividPanel by remember { mutableStateOf(false) }
+    var compareBefore by remember { mutableStateOf(false) }
+
     var outputFormat by remember { mutableStateOf(OutputFormat.JPEG) }
     var flashMode by remember { mutableStateOf(FlashMode.OFF) }
     var gridMode by remember { mutableStateOf(GridMode.RULE_OF_THIRDS) }
@@ -73,20 +84,31 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
     var evStep by remember { mutableIntStateOf(0) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     val controller = remember(context) {
         Camera2Controller(
             context = context,
-            onTelemetry = { t ->
-                telemetry = t
-            },
-            onCaptureSaved = { msg ->
-                statusMessage = msg
-            },
-            onError = { err ->
-                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-            }
+            onTelemetry = { t -> telemetry = t },
+            onCaptureSaved = { msg -> statusMessage = msg },
+            onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
         )
+    }
+
+    // Sinkronkan profil & efek live GPU preview
+    LaunchedEffect(activeProfile, vividConfig, compareBefore, textureViewRef) {
+        controller.setProfile(activeProfile)
+        controller.setVividConfig(vividConfig)
+        val view = textureViewRef ?: return@LaunchedEffect
+        val applyVivid = activeProfile == CameraProfile.VIVID && !compareBefore
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (applyVivid) {
+                val cm = VividImageProcessor.buildPreviewColorMatrix(vividConfig)
+                view.setRenderEffect(RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm)))
+            } else {
+                view.setRenderEffect(null)
+            }
+        }
     }
 
     LaunchedEffect(focusPoint) {
@@ -114,6 +136,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         onDispose { controller.stop() }
     }
 
+    val accentColor = when (activeProfile) {
+        CameraProfile.VIVID -> AuraVivid
+        else -> AuraCyan
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -121,11 +148,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             .systemBarsPadding(),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // 1. TOP MICRO-BAR (Obsidian Cinema)
+        // 1. TOP MICRO-BAR
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -145,7 +172,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             }
 
             TopPill(
-                label = "FLASH:${flashMode.shortLabel}",
+                label = "FL:${flashMode.shortLabel}",
                 active = flashMode != FlashMode.OFF,
                 activeColor = AuraAmber
             ) {
@@ -162,7 +189,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             TopPill(
                 label = gridMode.shortLabel,
                 active = gridMode != GridMode.NONE,
-                activeColor = AuraCyan
+                activeColor = accentColor
             ) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 gridMode = when (gridMode) {
@@ -172,12 +199,26 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
+            if (activeProfile == CameraProfile.VIVID) {
+                TopPill(
+                    label = if (compareBefore) "ORIG" else "COLOR",
+                    active = showVividPanel || !compareBefore,
+                    activeColor = AuraVivid
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showVividPanel = !showVividPanel
+                    showEvSlider = false
+                    showZoomSlider = false
+                }
+            }
+
             TopPill(
-                label = "EV ${telemetry.formattedEv()}",
+                label = "EV${telemetry.formattedEv()}",
                 active = showEvSlider || evStep != 0,
                 activeColor = AuraAmber
             ) {
                 showEvSlider = !showEvSlider
+                if (showEvSlider) showVividPanel = false
             }
 
             TopPill(
@@ -188,7 +229,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             )
         }
 
-        // 2. VIEWFINDER (4:3 sesuai sensor asli 4080x3060 / 2304x1728)
+        // 2. VIEWFINDER (4:3)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -217,28 +258,25 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     TextureView(ctx).also { tv ->
+                        textureViewRef = tv
                         controller.start(tv)
                     }
                 }
             )
 
-            // Grid Overlay
             if (gridMode != GridMode.NONE) {
                 GridOverlay(gridMode)
             }
 
-            // Focus Reticle
             focusPoint?.let { pt ->
-                FocusReticle(pt)
+                FocusReticle(pt, accentColor)
             }
 
-                        // Capture Flash Effect
             androidx.compose.animation.AnimatedVisibility(
                 visible = shutterFlash,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
-
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -259,15 +297,41 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 val apertureText = if (telemetry.aperture > 0f) {
                     String.format(Locale.US, "f/%.2f", telemetry.aperture)
                 } else "f/--"
+                val badge = if (activeProfile == CameraProfile.VIVID) {
+                    if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
+                } else ""
                 Text(
-                    text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"}  •  ${telemetry.formattedShutter()}  •  $apertureText  •  ${String.format(Locale.US, "%.1fx", currentZoom)}",
+                    text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
                     color = TextPrimary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
 
-            // Status / Save Feedback Pill
+            // Before / After quick pill saat Mode VIVID aktif
+            if (activeProfile == CameraProfile.VIVID) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 12.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (compareBefore) AuraAmber.copy(alpha = 0.85f) else GlassBg)
+                        .border(0.75.dp, if (compareBefore) AuraAmber else AuraVivid, RoundedCornerShape(50))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            compareBefore = !compareBefore
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = if (compareBefore) "BEFORE" else "VIVID ON",
+                        color = if (compareBefore) Color.Black else AuraVivid,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             statusMessage?.let { msg ->
                 Box(
                     modifier = Modifier
@@ -275,12 +339,12 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .padding(bottom = 12.dp)
                         .clip(RoundedCornerShape(50))
                         .background(Color(0xCC002B33))
-                        .border(0.75.dp, AuraCyan, RoundedCornerShape(50))
+                        .border(0.75.dp, accentColor, RoundedCornerShape(50))
                         .padding(horizontal = 14.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = msg,
-                        color = AuraCyan,
+                        color = accentColor,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -288,14 +352,88 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             }
         }
 
-        // 3. BOTTOM CONTROL DECK (Thumb-Zone First)
+        // 3. BOTTOM CONTROL DECK
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // EV Slider (tampil saat tombol EV diketuk)
+            // Vivid Studio Panel
+            AnimatedVisibility(visible = activeProfile == CameraProfile.VIVID && showVividPanel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, AuraVivid.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            VividPreset.entries.forEach { preset ->
+                                val selected = vividConfig.preset == preset
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) AuraVivid else Color.Transparent)
+                                        .border(0.6.dp, if (selected) AuraVivid else GlassBorder, RoundedCornerShape(50))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            vividConfig = VividColorConfig.fromPreset(preset)
+                                            compareBefore = false
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        color = if (selected) Color.Black else TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "RESET",
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                vividConfig = VividColorConfig.fromPreset(VividPreset.HASLI)
+                                compareBefore = false
+                            }
+                        )
+                    }
+
+                    VividMiniSlider("INTENSITY", vividConfig.intensity, AuraVivid) {
+                        vividConfig = vividConfig.copy(intensity = it)
+                    }
+                    VividMiniSlider("BLUE", vividConfig.blueBoost, Color(0xFF4FC3F7)) {
+                        vividConfig = vividConfig.copy(blueBoost = it)
+                    }
+                    VividMiniSlider("RED", vividConfig.redBoost, Color(0xFFFF5252)) {
+                        vividConfig = vividConfig.copy(redBoost = it)
+                    }
+                    VividMiniSlider("GREEN", vividConfig.greenBoost, Color(0xFF69F0AE)) {
+                        vividConfig = vividConfig.copy(greenBoost = it)
+                    }
+                    VividMiniSlider("HDR LIFT", vividConfig.hdrLift, AuraAmber) {
+                        vividConfig = vividConfig.copy(hdrLift = it)
+                    }
+                    VividMiniSlider("CONTRAST", vividConfig.contrast, Color.White) {
+                        vividConfig = vividConfig.copy(contrast = it)
+                    }
+                }
+            }
+
+            // EV Slider
             AnimatedVisibility(visible = showEvSlider) {
                 Row(
                     modifier = Modifier
@@ -334,7 +472,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
-            // Zoom Slider (buka lewat ketuk ulang tombol zoom aktif)
+            // Zoom Slider
             AnimatedVisibility(visible = showZoomSlider) {
                 Row(
                     modifier = Modifier
@@ -345,7 +483,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("ZOOM", color = AuraCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("ZOOM", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(8.dp))
                     Slider(
                         value = currentZoom,
@@ -355,8 +493,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         },
                         valueRange = 1f..telemetry.maxZoom.coerceAtLeast(1f),
                         colors = SliderDefaults.colors(
-                            thumbColor = AuraCyan,
-                            activeTrackColor = AuraCyan
+                            thumbColor = accentColor,
+                            activeTrackColor = accentColor
                         ),
                         modifier = Modifier.weight(1f)
                     )
@@ -395,7 +533,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         Box(
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(if (selected) AuraCyan else Color.Transparent)
+                                .background(if (selected) accentColor else Color.Transparent)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (selected) {
@@ -419,7 +557,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
-            // 1-Tap Profile Switcher (Tahap selanjutnya: aktifkan shader Vivid, Night, Beauty, Cinema)
+            // 1-Tap Profile Switcher
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -428,24 +566,39 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             ) {
                 CameraProfile.entries.forEach { profile ->
                     val selected = profile == activeProfile
+                    val color = if (profile == CameraProfile.VIVID) AuraVivid else AuraCyan
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (profile == CameraProfile.NATURAL) {
-                                activeProfile = profile
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    "Mode ${profile.label} masuk tahap berikutnya — Natural aktif penuh.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                            when (profile) {
+                                CameraProfile.NATURAL -> {
+                                    activeProfile = profile
+                                    showVividPanel = false
+                                    compareBefore = false
+                                }
+                                CameraProfile.VIVID -> {
+                                    if (activeProfile == CameraProfile.VIVID) {
+                                        showVividPanel = !showVividPanel
+                                    } else {
+                                        activeProfile = profile
+                                        compareBefore = false
+                                        showVividPanel = true
+                                    }
+                                }
+                                else -> {
+                                    Toast.makeText(
+                                        context,
+                                        "Mode ${profile.label} masuk tahap berikutnya.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         }
                     ) {
                         Text(
                             text = profile.label,
-                            color = if (selected) AuraCyan else TextMuted,
+                            color = if (selected) color else TextMuted,
                             fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             letterSpacing = 0.8.sp
@@ -454,7 +607,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         Box(
                             modifier = Modifier
                                 .size(width = if (selected) 18.dp else 0.dp, height = 2.dp)
-                                .background(AuraCyan, RoundedCornerShape(1.dp))
+                                .background(color, RoundedCornerShape(1.dp))
                         )
                     }
                 }
@@ -468,7 +621,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Gallery Shortcut
                 Box(
                     modifier = Modifier
                         .size(50.dp)
@@ -489,11 +641,15 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     Text("IMG", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
 
-                // Adaptive Shutter Button
                 val shutterScale by animateFloatAsState(
                     targetValue = if (shutterFlash) 0.9f else 1f,
                     label = "shutterScale"
                 )
+                val innerColor = when {
+                    outputFormat == OutputFormat.RAW_DNG -> AuraAmber
+                    activeProfile == CameraProfile.VIVID -> AuraVivid
+                    else -> Color.White
+                }
                 Box(
                     modifier = Modifier
                         .size(76.dp)
@@ -502,7 +658,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .border(3.5.dp, Color.White, CircleShape)
                         .padding(6.dp)
                         .clip(CircleShape)
-                        .background(if (outputFormat == OutputFormat.RAW_DNG) AuraAmber else Color.White)
+                        .background(innerColor)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             shutterFlash = true
@@ -510,7 +666,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         }
                 )
 
-                // Switch Front / Back Camera
                 Box(
                     modifier = Modifier
                         .size(50.dp)
@@ -525,10 +680,51 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("↻", color = AuraCyan, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("↻", color = accentColor, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun VividMiniSlider(
+    label: String,
+    value: Float,
+    color: Color,
+    onChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = TextMuted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(62.dp)
+        )
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = 0f..1f,
+            colors = SliderDefaults.colors(
+                thumbColor = color,
+                activeTrackColor = color,
+                inactiveTrackColor = Color(0x33FFFFFF)
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${(value * 100).toInt()}",
+            color = TextPrimary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.width(26.dp)
+        )
     }
 }
 
@@ -545,7 +741,7 @@ private fun TopPill(
             .background(if (active) activeColor.copy(alpha = 0.18f) else GlassBg)
             .border(0.75.dp, if (active) activeColor else GlassBorder, RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -573,16 +769,16 @@ private fun GridOverlay(mode: GridMode) {
 }
 
 @Composable
-private fun FocusReticle(point: Offset) {
+private fun FocusReticle(point: Offset, color: Color) {
     Canvas(modifier = Modifier.fillMaxSize()) {
         drawCircle(
-            color = AuraCyan,
+            color = color,
             radius = 32.dp.toPx(),
             center = point,
             style = Stroke(width = 1.8.dp.toPx())
         )
         drawCircle(
-            color = AuraCyan,
+            color = color,
             radius = 3.dp.toPx(),
             center = point
         )
