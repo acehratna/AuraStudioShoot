@@ -42,8 +42,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.aura.studioshoot.beauty.BeautyImageProcessor
 import com.aura.studioshoot.camera.Camera2Controller
 import com.aura.studioshoot.color.VividImageProcessor
+import com.aura.studioshoot.core.BeautyModeConfig
+import com.aura.studioshoot.core.BeautyPreset
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
@@ -61,6 +64,7 @@ private val GlassBorder = Color(0x26FFFFFF)
 private val AuraCyan = Color(0xFF00E5FF)
 private val AuraAmber = Color(0xFFFFB300)
 private val AuraVivid = Color(0xFFFF5E7E)
+private val AuraBeauty = Color(0xFFFF86C8)
 private val TextPrimary = Color(0xFFF3F6FA)
 private val TextMuted = Color(0xFF9EA7B3)
 
@@ -73,8 +77,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
+    var beautyConfig by remember { mutableStateOf(BeautyModeConfig()) }
     var showVividPanel by remember { mutableStateOf(false) }
     var showNightPanel by remember { mutableStateOf(false) }
+    var showBeautyPanel by remember { mutableStateOf(false) }
     var compareBefore by remember { mutableStateOf(false) }
 
     var outputFormat by remember { mutableStateOf(OutputFormat.JPEG) }
@@ -100,19 +106,22 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         )
     }
 
-    LaunchedEffect(activeProfile, vividConfig, nightConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, vividConfig, nightConfig, beautyConfig, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setVividConfig(vividConfig)
         controller.setNightConfig(nightConfig)
+        controller.setBeautyConfig(beautyConfig)
         val view = textureViewRef ?: return@LaunchedEffect
-        val applyVivid = activeProfile == CameraProfile.VIVID && !compareBefore
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (applyVivid) {
-                val cm = VividImageProcessor.buildPreviewColorMatrix(vividConfig)
-                view.setRenderEffect(RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm)))
-            } else {
-                view.setRenderEffect(null)
+            val matrix = when {
+                compareBefore -> null
+                activeProfile == CameraProfile.VIVID -> VividImageProcessor.buildPreviewColorMatrix(vividConfig)
+                activeProfile == CameraProfile.BEAUTY -> BeautyImageProcessor.buildPreviewColorMatrix(beautyConfig)
+                else -> null
             }
+            view.setRenderEffect(
+                matrix?.let { RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(it)) }
+            )
         }
     }
 
@@ -144,6 +153,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     val accentColor = when (activeProfile) {
         CameraProfile.VIVID -> AuraVivid
         CameraProfile.NIGHT -> AuraAmber
+        CameraProfile.BEAUTY -> AuraBeauty
         else -> AuraCyan
     }
 
@@ -231,6 +241,19 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
+            if (activeProfile == CameraProfile.BEAUTY) {
+                TopPill(
+                    label = beautyConfig.preset.label,
+                    active = showBeautyPanel || !compareBefore,
+                    activeColor = AuraBeauty
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showBeautyPanel = !showBeautyPanel
+                    showEvSlider = false
+                    showZoomSlider = false
+                }
+            }
+
             TopPill(
                 label = "EV${telemetry.formattedEv()}",
                 active = showEvSlider || evStep != 0,
@@ -240,6 +263,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 if (showEvSlider) {
                     showVividPanel = false
                     showNightPanel = false
+                    showBeautyPanel = false
                 }
             }
 
@@ -322,6 +346,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 val badge = when (activeProfile) {
                     CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
                     CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
+                    CameraProfile.BEAUTY -> if (compareBefore) " • ORIG" else " • ${beautyConfig.preset.label}"
                     else -> ""
                 }
                 Text(
@@ -351,14 +376,22 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
-            if (activeProfile == CameraProfile.VIVID) {
+            // Before / After quick pill (VIVID & BEAUTY)
+            if (activeProfile == CameraProfile.VIVID || activeProfile == CameraProfile.BEAUTY) {
+                val labelText = if (compareBefore) {
+                    "BEFORE"
+                } else if (activeProfile == CameraProfile.VIVID) {
+                    "VIVID ON"
+                } else {
+                    "BEAUTY ON"
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 12.dp, bottom = 12.dp)
                         .clip(RoundedCornerShape(50))
                         .background(if (compareBefore) AuraAmber.copy(alpha = 0.85f) else GlassBg)
-                        .border(0.75.dp, if (compareBefore) AuraAmber else AuraVivid, RoundedCornerShape(50))
+                        .border(0.75.dp, if (compareBefore) AuraAmber else accentColor, RoundedCornerShape(50))
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             compareBefore = !compareBefore
@@ -366,8 +399,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = if (compareBefore) "BEFORE" else "VIVID ON",
-                        color = if (compareBefore) Color.Black else AuraVivid,
+                        text = labelText,
+                        color = if (compareBefore) Color.Black else accentColor,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -531,6 +564,74 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
+            // Beauty Studio Panel
+            AnimatedVisibility(visible = activeProfile == CameraProfile.BEAUTY && showBeautyPanel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, AuraBeauty.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            BeautyPreset.entries.forEach { preset ->
+                                val selected = beautyConfig.preset == preset
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) AuraBeauty else Color.Transparent)
+                                        .border(0.6.dp, if (selected) AuraBeauty else GlassBorder, RoundedCornerShape(50))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            beautyConfig = BeautyModeConfig.fromPreset(preset)
+                                            compareBefore = false
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        color = if (selected) Color.Black else TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "RESET",
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                beautyConfig = BeautyModeConfig.fromPreset(BeautyPreset.GLOW)
+                                compareBefore = false
+                            }
+                        )
+                    }
+
+                    StudioMiniSlider("SMOOTH", beautyConfig.smooth, AuraBeauty) {
+                        beautyConfig = beautyConfig.copy(smooth = it)
+                    }
+                    StudioMiniSlider("BRIGHT", beautyConfig.brighten, Color.White) {
+                        beautyConfig = beautyConfig.copy(brighten = it)
+                    }
+                    StudioMiniSlider("ROSY", beautyConfig.rosy, Color(0xFFFF7A90)) {
+                        beautyConfig = beautyConfig.copy(rosy = it)
+                    }
+                    StudioMiniSlider("CLARITY", beautyConfig.clarity, AuraCyan) {
+                        beautyConfig = beautyConfig.copy(clarity = it)
+                    }
+                }
+            }
+
             // EV Slider
             AnimatedVisibility(visible = showEvSlider) {
                 Row(
@@ -667,6 +768,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     val color = when (profile) {
                         CameraProfile.VIVID -> AuraVivid
                         CameraProfile.NIGHT -> AuraAmber
+                        CameraProfile.BEAUTY -> AuraBeauty
                         else -> AuraCyan
                     }
                     Column(
@@ -678,6 +780,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     activeProfile = profile
                                     showVividPanel = false
                                     showNightPanel = false
+                                    showBeautyPanel = false
                                     compareBefore = false
                                 }
                                 CameraProfile.VIVID -> {
@@ -688,6 +791,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         compareBefore = false
                                         showVividPanel = true
                                         showNightPanel = false
+                                        showBeautyPanel = false
                                     }
                                 }
                                 CameraProfile.NIGHT -> {
@@ -698,6 +802,18 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         compareBefore = false
                                         showNightPanel = true
                                         showVividPanel = false
+                                        showBeautyPanel = false
+                                    }
+                                }
+                                CameraProfile.BEAUTY -> {
+                                    if (activeProfile == CameraProfile.BEAUTY) {
+                                        showBeautyPanel = !showBeautyPanel
+                                    } else {
+                                        activeProfile = profile
+                                        compareBefore = false
+                                        showBeautyPanel = true
+                                        showVividPanel = false
+                                        showNightPanel = false
                                     }
                                 }
                                 else -> {
@@ -763,6 +879,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     outputFormat == OutputFormat.RAW_DNG -> AuraAmber
                     activeProfile == CameraProfile.VIVID -> AuraVivid
                     activeProfile == CameraProfile.NIGHT -> AuraAmber
+                    activeProfile == CameraProfile.BEAUTY -> AuraBeauty
                     else -> Color.White
                 }
                 Box(
