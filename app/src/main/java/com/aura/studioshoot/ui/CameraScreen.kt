@@ -48,6 +48,7 @@ import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.GridMode
+import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
@@ -71,7 +72,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
+    var nightConfig by remember { mutableStateOf(NightModeConfig()) }
     var showVividPanel by remember { mutableStateOf(false) }
+    var showNightPanel by remember { mutableStateOf(false) }
     var compareBefore by remember { mutableStateOf(false) }
 
     var outputFormat by remember { mutableStateOf(OutputFormat.JPEG) }
@@ -81,6 +84,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var showZoomSlider by remember { mutableStateOf(false) }
     var shutterFlash by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var processingMessage by remember { mutableStateOf<String?>(null) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var currentZoom by remember { mutableFloatStateOf(1f) }
     var evStep by remember { mutableIntStateOf(0) }
@@ -91,14 +95,15 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             context = context,
             onTelemetry = { t -> telemetry = t },
             onCaptureSaved = { msg -> statusMessage = msg },
+            onProcessingState = { msg -> processingMessage = msg },
             onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
         )
     }
 
-    // Sinkronkan profil & efek live GPU preview
-    LaunchedEffect(activeProfile, vividConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, vividConfig, nightConfig, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setVividConfig(vividConfig)
+        controller.setNightConfig(nightConfig)
         val view = textureViewRef ?: return@LaunchedEffect
         val applyVivid = activeProfile == CameraProfile.VIVID && !compareBefore
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -127,7 +132,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
     LaunchedEffect(statusMessage) {
         if (statusMessage != null) {
-            delay(2000L)
+            delay(2200L)
             statusMessage = null
         }
     }
@@ -138,6 +143,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
     val accentColor = when (activeProfile) {
         CameraProfile.VIVID -> AuraVivid
+        CameraProfile.NIGHT -> AuraAmber
         else -> AuraCyan
     }
 
@@ -212,13 +218,29 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
+            if (activeProfile == CameraProfile.NIGHT) {
+                TopPill(
+                    label = "${nightConfig.frameCount}F",
+                    active = showNightPanel,
+                    activeColor = AuraAmber
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showNightPanel = !showNightPanel
+                    showEvSlider = false
+                    showZoomSlider = false
+                }
+            }
+
             TopPill(
                 label = "EV${telemetry.formattedEv()}",
                 active = showEvSlider || evStep != 0,
                 activeColor = AuraAmber
             ) {
                 showEvSlider = !showEvSlider
-                if (showEvSlider) showVividPanel = false
+                if (showEvSlider) {
+                    showVividPanel = false
+                    showNightPanel = false
+                }
             }
 
             TopPill(
@@ -297,9 +319,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 val apertureText = if (telemetry.aperture > 0f) {
                     String.format(Locale.US, "f/%.2f", telemetry.aperture)
                 } else "f/--"
-                val badge = if (activeProfile == CameraProfile.VIVID) {
-                    if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
-                } else ""
+                val badge = when (activeProfile) {
+                    CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
+                    CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
+                    else -> ""
+                }
                 Text(
                     text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
                     color = TextPrimary,
@@ -308,7 +332,25 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 )
             }
 
-            // Before / After quick pill saat Mode VIVID aktif
+            // Processing Pill (Night Stacking)
+            processingMessage?.let { pMsg ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xDD1A1400))
+                        .border(1.dp, AuraAmber, RoundedCornerShape(50))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = pMsg,
+                        color = AuraAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             if (activeProfile == CameraProfile.VIVID) {
                 Box(
                     modifier = Modifier
@@ -412,23 +454,79 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         )
                     }
 
-                    VividMiniSlider("INTENSITY", vividConfig.intensity, AuraVivid) {
+                    StudioMiniSlider("INTENSITY", vividConfig.intensity, AuraVivid) {
                         vividConfig = vividConfig.copy(intensity = it)
                     }
-                    VividMiniSlider("BLUE", vividConfig.blueBoost, Color(0xFF4FC3F7)) {
+                    StudioMiniSlider("BLUE", vividConfig.blueBoost, Color(0xFF4FC3F7)) {
                         vividConfig = vividConfig.copy(blueBoost = it)
                     }
-                    VividMiniSlider("RED", vividConfig.redBoost, Color(0xFFFF5252)) {
+                    StudioMiniSlider("RED", vividConfig.redBoost, Color(0xFFFF5252)) {
                         vividConfig = vividConfig.copy(redBoost = it)
                     }
-                    VividMiniSlider("GREEN", vividConfig.greenBoost, Color(0xFF69F0AE)) {
+                    StudioMiniSlider("GREEN", vividConfig.greenBoost, Color(0xFF69F0AE)) {
                         vividConfig = vividConfig.copy(greenBoost = it)
                     }
-                    VividMiniSlider("HDR LIFT", vividConfig.hdrLift, AuraAmber) {
+                    StudioMiniSlider("HDR LIFT", vividConfig.hdrLift, AuraAmber) {
                         vividConfig = vividConfig.copy(hdrLift = it)
                     }
-                    VividMiniSlider("CONTRAST", vividConfig.contrast, Color.White) {
+                    StudioMiniSlider("CONTRAST", vividConfig.contrast, Color.White) {
                         vividConfig = vividConfig.copy(contrast = it)
+                    }
+                }
+            }
+
+            // Night Studio Panel
+            AnimatedVisibility(visible = activeProfile == CameraProfile.NIGHT && showNightPanel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, AuraAmber.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "NIGHT STACKING",
+                            color = AuraAmber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(4, 6, 8).forEach { count ->
+                                val selected = nightConfig.frameCount == count
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (selected) AuraAmber else Color.Transparent)
+                                        .border(0.6.dp, if (selected) AuraAmber else GlassBorder, RoundedCornerShape(50))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            nightConfig = nightConfig.copy(frameCount = count)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "${count}F",
+                                        color = if (selected) Color.Black else TextPrimary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    StudioMiniSlider("LIGHT", nightConfig.lightBoost, AuraAmber) {
+                        nightConfig = nightConfig.copy(lightBoost = it)
+                    }
+                    StudioMiniSlider("SHARPEN", nightConfig.sharpen, Color.White) {
+                        nightConfig = nightConfig.copy(sharpen = it)
                     }
                 }
             }
@@ -566,7 +664,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             ) {
                 CameraProfile.entries.forEach { profile ->
                     val selected = profile == activeProfile
-                    val color = if (profile == CameraProfile.VIVID) AuraVivid else AuraCyan
+                    val color = when (profile) {
+                        CameraProfile.VIVID -> AuraVivid
+                        CameraProfile.NIGHT -> AuraAmber
+                        else -> AuraCyan
+                    }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.clickable {
@@ -575,6 +677,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 CameraProfile.NATURAL -> {
                                     activeProfile = profile
                                     showVividPanel = false
+                                    showNightPanel = false
                                     compareBefore = false
                                 }
                                 CameraProfile.VIVID -> {
@@ -584,6 +687,17 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         activeProfile = profile
                                         compareBefore = false
                                         showVividPanel = true
+                                        showNightPanel = false
+                                    }
+                                }
+                                CameraProfile.NIGHT -> {
+                                    if (activeProfile == CameraProfile.NIGHT) {
+                                        showNightPanel = !showNightPanel
+                                    } else {
+                                        activeProfile = profile
+                                        compareBefore = false
+                                        showNightPanel = true
+                                        showVividPanel = false
                                     }
                                 }
                                 else -> {
@@ -648,6 +762,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 val innerColor = when {
                     outputFormat == OutputFormat.RAW_DNG -> AuraAmber
                     activeProfile == CameraProfile.VIVID -> AuraVivid
+                    activeProfile == CameraProfile.NIGHT -> AuraAmber
                     else -> Color.White
                 }
                 Box(
@@ -659,7 +774,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .padding(6.dp)
                         .clip(CircleShape)
                         .background(innerColor)
-                        .clickable {
+                        .clickable(enabled = processingMessage == null) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             shutterFlash = true
                             controller.capturePhoto(0)
@@ -688,7 +803,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 }
 
 @Composable
-private fun VividMiniSlider(
+private fun StudioMiniSlider(
     label: String,
     value: Float,
     color: Color,
