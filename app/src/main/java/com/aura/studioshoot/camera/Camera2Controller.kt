@@ -33,8 +33,10 @@ import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
+import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
 import com.aura.studioshoot.core.VividColorConfig
+import com.aura.studioshoot.night.NightStackProcessor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,6 +46,7 @@ class Camera2Controller(
     private val context: Context,
     private val onTelemetry: (CameraTelemetry) -> Unit,
     private val onCaptureSaved: (String) -> Unit,
+    private val onProcessingState: (String?) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -71,10 +74,17 @@ class Camera2Controller(
     private var currentFormat: OutputFormat = OutputFormat.JPEG
     @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
+    @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     private var primaryAperture: Float = 0f
     private var lastRawResult: TotalCaptureResult? = null
     private var lastRawImage: Image? = null
     private var lastTelemetryUpdateMs: Long = 0L
+
+    // State khusus Night Burst Stacking
+    private val nightBufferLock = Any()
+    private var isCapturingNightBurst: Boolean = false
+    private var expectedNightFrames: Int = 0
+    private val nightFrames = mutableListOf<ByteArray>()
 
     private val isFrontCamera: Boolean
         get() = characteristics?.get(CameraCharacteristics.LENS_FACING) ==
@@ -151,6 +161,10 @@ class Camera2Controller(
         currentVividConfig = config
     }
 
+    fun setNightConfig(config: NightModeConfig) {
+        currentNightConfig = config
+    }
+
     fun tapToFocus(normalizedX: Float, normalizedY: Float) {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
@@ -196,6 +210,11 @@ class Camera2Controller(
     }
 
     fun capturePhoto(deviceRotationDeg: Int = 0) {
+        if (currentProfile == CameraProfile.NIGHT) {
+            captureNightBurst(deviceRotationDeg)
+            return
+        }
+
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val handler = backgroundHandler ?: return
@@ -206,12 +225,8 @@ class Camera2Controller(
 
         runCatching {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-            if (captureJpeg) {
-                jpegReader?.surface?.let { builder.addTarget(it) }
-            }
-            if (captureRaw) {
-                rawReader?.surface?.let { builder.addTarget(it) }
-            }
+            if (captureJpeg) jpegReader?.surface?.let { builder.addTarget(it) }
+            if (captureRaw) rawReader?.surface?.let { builder.addTarget(it) }
 
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -247,6 +262,96 @@ class Camera2Controller(
         }.onFailure {
             onError("Gagal memotret: ${it.localizedMessage}")
         }
+    }
+
+    private fun captureNightBurst(deviceRotationDeg: Int) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val handler = backgroundHandler ?: return
+        val surface = jpegReader?.surface ?: return
+
+        synchronized(nightBufferLock) {
+            if (isCapturingNightBurst) return
+            isCapturingNightBurst = true
+            expectedNightFrames = currentNightConfig.frameCount.coerceIn(2, 8)
+            nightFrames.clear()
+        }
+
+        onProcessingState("NIGHT: Menangkap ${currentNightConfig.frameCount} frame...")
+
+        runCatching {
+            val requests = List(expectedNightFrames) {
+                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(surface)
+                    set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    // Sedikit naikkan EV untuk membantu detail bayangan di burst malam
+                    set(
+                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        (currentEvStep + 1).coerceIn(minEvStep, maxEvStep)
+                    )
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    applyZoom(this, currentZoom)
+                }.build()
+            }
+
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    finalizeNightBurstIfReady(force = true)
+                }
+            }, handler)
+        }.onFailure {
+            synchronized(nightBufferLock) {
+                isCapturingNightBurst = false
+                nightFrames.clear()
+            }
+            onProcessingState(null)
+            onError("Gagal Night Burst: ${it.localizedMessage}")
+        }
+    }
+
+    private fun finalizeNightBurstIfReady(force: Boolean = false) {
+        val framesToProcess: List<ByteArray>
+        val configSnapshot: NightModeConfig
+        synchronized(nightBufferLock) {
+            if (!isCapturingNightBurst) return
+            if (!force && nightFrames.size < expectedNightFrames) {
+                onProcessingState("NIGHT: ${nightFrames.size}/$expectedNightFrames frame...")
+                return
+            }
+            isCapturingNightBurst = false
+            framesToProcess = nightFrames.toList()
+            nightFrames.clear()
+            configSnapshot = currentNightConfig
+        }
+
+        if (framesToProcess.isEmpty()) {
+            onProcessingState(null)
+            onError("Night Burst kosong")
+            return
+        }
+
+        onProcessingState("NIGHT: Menggabungkan ${framesToProcess.size} frame...")
+        Thread {
+            val stacked = runCatching {
+                NightStackProcessor.stackAndEnhance(framesToProcess, configSnapshot)
+            }.getOrNull()
+            onProcessingState(null)
+            if (stacked != null) {
+                saveJpegBytes(stacked, prefix = "AURA_NIGHT", toastLabel = "NIGHT (${framesToProcess.size}f) tersimpan")
+            } else {
+                onError("Gagal memproses stacking malam")
+            }
+        }.start()
     }
 
     private val surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -286,11 +391,11 @@ class Camera2Controller(
                 ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: Size(1920, 1080)
 
-            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 3).apply {
+            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 8).apply {
                 setOnImageAvailableListener({ reader ->
-                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                     try {
-                        saveJpegImage(image)
+                        handleIncomingJpeg(image)
                     } finally {
                         image.close()
                     }
@@ -489,10 +594,22 @@ class Camera2Controller(
         }
     }
 
-    private fun saveJpegImage(image: Image) {
+    private fun handleIncomingJpeg(image: Image) {
         val buffer = image.planes[0].buffer
         val rawBytes = ByteArray(buffer.remaining())
         buffer.get(rawBytes)
+
+        val nightActive = synchronized(nightBufferLock) {
+            if (isCapturingNightBurst) {
+                nightFrames.add(rawBytes)
+                true
+            } else false
+        }
+
+        if (nightActive) {
+            finalizeNightBurstIfReady()
+            return
+        }
 
         val isVivid = currentProfile == CameraProfile.VIVID
         val finalBytes = if (isVivid) {
@@ -503,7 +620,14 @@ class Camera2Controller(
             rawBytes
         }
 
-        val prefix = if (isVivid) "AURA_VIVID" else "AURA"
+        saveJpegBytes(
+            bytes = finalBytes,
+            prefix = if (isVivid) "AURA_VIVID" else "AURA",
+            toastLabel = if (isVivid) "VIVID tersimpan" else "Tersimpan"
+        )
+    }
+
+    private fun saveJpegBytes(bytes: ByteArray, prefix: String, toastLabel: String) {
         val name = "${prefix}_${timestamp()}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -525,13 +649,13 @@ class Camera2Controller(
         }
 
         runCatching {
-            resolver.openOutputStream(uri)?.use { it.write(finalBytes) }
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
-            onCaptureSaved(if (isVivid) "VIVID tersimpan: $name" else "Tersimpan: $name")
+            onCaptureSaved("$toastLabel: $name")
         }.onFailure {
             resolver.delete(uri, null, null)
             onError("Gagal menulis JPEG: ${it.localizedMessage}")
