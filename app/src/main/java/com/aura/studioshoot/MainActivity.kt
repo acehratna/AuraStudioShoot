@@ -19,20 +19,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.aura.studioshoot.ui.ProbeReportScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                BootstrapScreen()
+                AuraEntryScreen()
             }
         }
     }
 }
 
 @Composable
-private fun BootstrapScreen() {
+private fun AuraEntryScreen() {
     val context = LocalContext.current
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -47,33 +48,31 @@ private fun BootstrapScreen() {
         hasCameraPermission = result[Manifest.permission.CAMERA] == true
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+    if (hasCameraPermission) {
+        ProbeReportScreen()
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = "AURA STUDIO SHOOT",
-                color = Color(0xFF00E5FF),
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = if (hasCameraPermission) {
-                    "Izin kamera aktif. Siap lanjut ke Camera Probe."
-                } else {
-                    "Berikan izin kamera & mikrofon untuk memulai."
-                },
-                color = Color(0xFFE0E0E0),
-                fontSize = 14.sp
-            )
-            if (!hasCameraPermission) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = "AURA STUDIO SHOOT",
+                    color = Color(0xFF00E5FF),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Berikan izin kamera & mikrofon untuk membaca hardware.",
+                    color = Color(0xFFE0E0E0),
+                    fontSize = 14.sp
+                )
                 Button(
                     onClick = {
                         permissionLauncher.launch(
