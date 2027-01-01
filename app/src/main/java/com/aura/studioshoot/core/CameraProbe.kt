@@ -3,6 +3,7 @@ package com.aura.studioshoot.core
 import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraExtensionCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.media.MediaRecorder
@@ -22,6 +23,7 @@ data class CameraHardwareInfo(
     val sensorSizeMm: String,
     val activeArraySize: String,
     val capabilities: List<String>,
+    val supportedExtensions: List<String>,
     val isoRange: String,
     val exposureTimeRange: String,
     val maxDigitalZoom: Float,
@@ -51,6 +53,7 @@ data class CameraHardwareInfo(
         appendLine("Max Zoom (Dig) : ${String.format(Locale.US, "%.2fx", maxDigitalZoom)}")
         appendLine("Zoom Ratio Rng : $zoomRatioRange")
         appendLine("OIS / EIS      : OIS=${if (hasOis) "YES" else "NO"} | EIS=${if (hasEis) "YES" else "NO"}")
+        appendLine("OEM Extensions : ${if (supportedExtensions.isEmpty()) "TIDAK ADA / DIKUNCI" else supportedExtensions.joinToString(", ")}")
         appendLine("Max JPEG       : $maxJpegSize")
         appendLine("Max RAW (DNG)  : $maxRawSize")
         appendLine("Max Video      : $maxVideoSize")
@@ -141,6 +144,15 @@ object CameraProbe {
             ?.distinct()
             .orEmpty()
 
+        val supportedExtensions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                val extChars = manager.getCameraExtensionCharacteristics(cameraId)
+                extChars.supportedExtensions.map { mapExtensionName(it) }
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
         val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let {
             "${it.lower} - ${it.upper}"
         } ?: "N/A"
@@ -197,6 +209,7 @@ object CameraProbe {
             sensorSizeMm = sensorSize,
             activeArraySize = activeArray,
             capabilities = capabilities,
+            supportedExtensions = supportedExtensions,
             isoRange = isoRange,
             exposureTimeRange = exposureRange,
             maxDigitalZoom = maxDigZoom,
@@ -228,6 +241,26 @@ object CameraProbe {
             val denom = (1.0 / seconds).toLong().coerceAtLeast(1L)
             "1/${denom}s"
         }
+    }
+
+    private fun mapExtensionName(ext: Int): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        when (ext) {
+            CameraExtensionCharacteristics.EXTENSION_AUTOMATIC -> "AUTO"
+            CameraExtensionCharacteristics.EXTENSION_BOKEH -> "BOKEH"
+            CameraExtensionCharacteristics.EXTENSION_HDR -> "HDR"
+            CameraExtensionCharacteristics.EXTENSION_NIGHT -> "NIGHT"
+            else -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ext == CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH
+                ) {
+                    "FACE_RETOUCH"
+                } else {
+                    "EXT_$ext"
+                }
+            }
+        }
+    } else {
+        "EXT_$ext"
     }
 
     private fun mapCapabilityName(cap: Int): String = when (cap) {
