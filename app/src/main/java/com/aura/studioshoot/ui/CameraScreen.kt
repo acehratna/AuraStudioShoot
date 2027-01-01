@@ -232,12 +232,13 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 FocusReticle(pt)
             }
 
-            // Capture Flash Effect
-            AnimatedVisibility(
+                        // Capture Flash Effect
+            androidx.compose.animation.AnimatedVisibility(
                 visible = shutterFlash,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
+
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
