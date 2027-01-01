@@ -1,0 +1,600 @@
+package com.aura.studioshoot.camera
+
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
+import android.media.ImageReader
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
+import com.aura.studioshoot.core.CameraTelemetry
+import com.aura.studioshoot.core.FlashMode
+import com.aura.studioshoot.core.OutputFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executor
+
+class Camera2Controller(
+    private val context: Context,
+    private val onTelemetry: (CameraTelemetry) -> Unit,
+    private val onCaptureSaved: (String) -> Unit,
+    private val onError: (String) -> Unit
+) {
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+
+    private var backgroundThread: HandlerThread? = null
+    private var backgroundHandler: Handler? = null
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewRequestBuilder: CaptureRequest.Builder? = null
+    private var jpegReader: ImageReader? = null
+    private var rawReader: ImageReader? = null
+    private var textureView: TextureView? = null
+
+    private var currentCameraId: String = "0"
+    private var characteristics: CameraCharacteristics? = null
+    private var sensorActiveArray: Rect? = null
+    private var currentZoom: Float = 1f
+    private var maxZoom: Float = 10f
+    private var currentEvStep: Int = 0
+    private var minEvStep: Int = -6
+    private var maxEvStep: Int = 6
+    private var evStepSize: Float = 0.5f
+    private var currentFlashMode: FlashMode = FlashMode.OFF
+    private var currentFormat: OutputFormat = OutputFormat.JPEG
+    private var primaryAperture: Float = 0f
+    private var lastRawResult: TotalCaptureResult? = null
+    private var lastRawImage: Image? = null
+    private var lastTelemetryUpdateMs: Long = 0L
+
+    private val isFrontCamera: Boolean
+        get() = characteristics?.get(CameraCharacteristics.LENS_FACING) ==
+            CameraCharacteristics.LENS_FACING_FRONT
+
+    fun start(view: TextureView) {
+        textureView = view
+        startBackgroundThread()
+        if (view.isAvailable) {
+            openCamera(currentCameraId)
+        } else {
+            view.surfaceTextureListener = surfaceTextureListener
+        }
+    }
+
+    fun stop() {
+        closeCamera()
+        stopBackgroundThread()
+        textureView = null
+    }
+
+    fun switchCamera() {
+        val nextId = if (currentCameraId == "0") {
+            cameraManager.cameraIdList.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            } ?: "1"
+        } else {
+            cameraManager.cameraIdList.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: "0"
+        }
+
+        if (nextId == currentCameraId) return
+        currentCameraId = nextId
+        currentZoom = 1f
+        currentEvStep = 0
+        closeCamera()
+        openCamera(currentCameraId)
+    }
+
+    fun setZoom(zoom: Float) {
+        val clamped = zoom.coerceIn(1f, maxZoom)
+        currentZoom = clamped
+        val builder = previewRequestBuilder ?: return
+        applyZoom(builder, clamped)
+        updateRepeatingPreview()
+    }
+
+    fun setEvStep(step: Int) {
+        currentEvStep = step.coerceIn(minEvStep, maxEvStep)
+        val builder = previewRequestBuilder ?: return
+        builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
+        updateRepeatingPreview()
+    }
+
+    fun setFlashMode(mode: FlashMode) {
+        currentFlashMode = mode
+        val builder = previewRequestBuilder ?: return
+        applyFlashMode(builder, mode, isCapture = false)
+        updateRepeatingPreview()
+    }
+
+    fun setOutputFormat(format: OutputFormat) {
+        currentFormat = format
+    }
+
+    fun tapToFocus(normalizedX: Float, normalizedY: Float) {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val array = sensorActiveArray ?: return
+        val handler = backgroundHandler ?: return
+
+        val focusX = (normalizedX.coerceIn(0f, 1f) * array.width()).toInt()
+        val focusY = (normalizedY.coerceIn(0f, 1f) * array.height()).toInt()
+        val halfBox = (minOf(array.width(), array.height()) * 0.08f).toInt()
+
+        val rect = Rect(
+            (focusX - halfBox).coerceAtLeast(0),
+            (focusY - halfBox).coerceAtLeast(0),
+            (focusX + halfBox).coerceAtMost(array.width()),
+            (focusY + halfBox).coerceAtMost(array.height())
+        )
+        val meteringArea = arrayOf(MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX))
+
+        runCatching {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, meteringArea)
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, meteringArea)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            session.capture(builder.build(), null, handler)
+
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), previewCallback, handler)
+
+            // Kembalikan ke Continuous AF setelah 3.5 detik agar kamera tetap responsif
+            handler.postDelayed({
+                runCatching {
+                    previewRequestBuilder?.let { b ->
+                        b.set(
+                            CaptureRequest.CONTROL_AF_MODE,
+                            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                        )
+                        updateRepeatingPreview()
+                    }
+                }
+            }, 3500L)
+        }
+    }
+
+    fun capturePhoto(deviceRotationDeg: Int = 0) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val handler = backgroundHandler ?: return
+
+        val captureJpeg = currentFormat == OutputFormat.JPEG || currentFormat == OutputFormat.RAW_PLUS_JPEG
+        val captureRaw = (currentFormat == OutputFormat.RAW_DNG || currentFormat == OutputFormat.RAW_PLUS_JPEG) &&
+            rawReader != null
+
+        runCatching {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            if (captureJpeg) {
+                jpegReader?.surface?.let { builder.addTarget(it) }
+            }
+            if (captureRaw) {
+                rawReader?.surface?.let { builder.addTarget(it) }
+            }
+
+            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
+            builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+            builder.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+
+            applyZoom(builder, currentZoom)
+            applyFlashMode(builder, currentFlashMode, isCapture = true)
+
+            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (captureRaw) {
+                        lastRawResult = result
+                        trySavePendingRaw()
+                    }
+                }
+
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    onError("Gagal mengambil foto (kode ${failure.reason})")
+                }
+            }, handler)
+        }.onFailure {
+            onError("Gagal memotret: ${it.localizedMessage}")
+        }
+    }
+
+    private val surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+            openCamera(currentCameraId)
+        }
+
+        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCamera(cameraId: String) {
+        val handler = backgroundHandler ?: return
+        runCatching {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            characteristics = chars
+            sensorActiveArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            primaryAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                ?.firstOrNull() ?: 0f
+
+            val maxDigZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+            maxZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: maxDigZoom
+            } else {
+                maxDigZoom
+            }
+
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            minEvStep = evRange?.lower ?: -6
+            maxEvStep = evRange?.upper ?: 6
+            evStepSize = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.5f
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val jpegSize = map?.getOutputSizes(ImageFormat.JPEG)
+                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: Size(1920, 1080)
+
+            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 3).apply {
+                setOnImageAvailableListener({ reader ->
+                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        saveJpegImage(image)
+                    } finally {
+                        image.close()
+                    }
+                }, handler)
+            }
+
+            val rawSize = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+            rawReader = rawSize?.let { size ->
+                ImageReader.newInstance(size.width, size.height, ImageFormat.RAW_SENSOR, 2).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        lastRawImage?.close()
+                        lastRawImage = image
+                        trySavePendingRaw()
+                    }, handler)
+                }
+            }
+
+            cameraManager.openCamera(cameraId, stateCallback, handler)
+        }.onFailure {
+            onError("Tidak bisa membuka kamera $cameraId: ${it.localizedMessage}")
+        }
+    }
+
+    private val stateCallback = object : CameraDevice.StateCallback() {
+        override fun onOpened(camera: CameraDevice) {
+            cameraDevice = camera
+            createPreviewSession(camera)
+        }
+
+        override fun onDisconnected(camera: CameraDevice) {
+            camera.close()
+            cameraDevice = null
+        }
+
+        override fun onError(camera: CameraDevice, error: Int) {
+            camera.close()
+            cameraDevice = null
+            onError("Kamera error (kode $error)")
+        }
+    }
+
+    private fun createPreviewSession(camera: CameraDevice) {
+        val view = textureView ?: return
+        val texture = view.surfaceTexture ?: return
+        val chars = characteristics ?: return
+        val handler = backgroundHandler ?: return
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        val previewSize = chooseOptimalPreviewSize(map.getOutputSizes(SurfaceTexture::class.java))
+        texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+        val previewSurface = Surface(texture)
+
+        val surfaces = buildList {
+            add(previewSurface)
+            jpegReader?.surface?.let(::add)
+            rawReader?.surface?.let(::add)
+        }
+
+        runCatching {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(previewSurface)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
+                applyZoom(this, currentZoom)
+                applyFlashMode(this, currentFlashMode, isCapture = false)
+            }
+            previewRequestBuilder = builder
+
+            val sessionCallback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cameraDevice == null) return
+                    captureSession = session
+                    updateRepeatingPreview()
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    onError("Gagal konfigurasi sesi kamera")
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val configs = surfaces.map { OutputConfiguration(it) }
+                val executor = Executor { cmd -> handler.post(cmd) }
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    configs,
+                    executor,
+                    sessionCallback
+                )
+                camera.createCaptureSession(sessionConfig)
+            } else {
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(surfaces, sessionCallback, handler)
+            }
+        }.onFailure {
+            onError("Gagal memulai preview: ${it.localizedMessage}")
+        }
+    }
+
+    private fun updateRepeatingPreview() {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val handler = backgroundHandler ?: return
+        runCatching {
+            session.setRepeatingRequest(builder.build(), previewCallback, handler)
+        }
+    }
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val now = System.currentTimeMillis()
+            if (now - lastTelemetryUpdateMs < 180L) return
+            lastTelemetryUpdateMs = now
+
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            onTelemetry(
+                CameraTelemetry(
+                    iso = iso,
+                    exposureNs = expNs,
+                    aperture = primaryAperture,
+                    zoomRatio = currentZoom,
+                    evStep = currentEvStep,
+                    minEvStep = minEvStep,
+                    maxEvStep = maxEvStep,
+                    evCompensationStepSize = evStepSize,
+                    maxZoom = maxZoom,
+                    isFrontCamera = isFrontCamera
+                )
+            )
+        }
+    }
+
+    private fun applyZoom(builder: CaptureRequest.Builder, zoom: Float) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        } else {
+            val active = sensorActiveArray ?: return
+            val cropW = (active.width() / zoom).toInt()
+            val cropH = (active.height() / zoom).toInt()
+            val left = (active.width() - cropW) / 2
+            val top = (active.height() - cropH) / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+        }
+    }
+
+    private fun applyFlashMode(builder: CaptureRequest.Builder, mode: FlashMode, isCapture: Boolean) {
+        if (isFrontCamera) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            return
+        }
+        when (mode) {
+            FlashMode.OFF -> {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            }
+            FlashMode.AUTO -> {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH)
+            }
+            FlashMode.ON -> {
+                builder.set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    if (isCapture) CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                    else CameraMetadata.CONTROL_AE_MODE_ON
+                )
+            }
+        }
+    }
+
+    private fun chooseOptimalPreviewSize(sizes: Array<Size>?): Size {
+        if (sizes.isNullOrEmpty()) return Size(1440, 1080)
+        val fourByThree = sizes.filter {
+            val ratio = it.width.toFloat() / it.height.toFloat()
+            kotlin.math.abs(ratio - (4f / 3f)) < 0.05f && it.width <= 1920
+        }
+        return fourByThree.maxByOrNull { it.width * it.height }
+            ?: sizes.firstOrNull { it.width <= 1920 }
+            ?: sizes.first()
+    }
+
+    private fun computeJpegOrientation(deviceRotationDeg: Int): Int {
+        val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        return if (isFrontCamera) {
+            (sensorOrientation + deviceRotationDeg) % 360
+        } else {
+            (sensorOrientation - deviceRotationDeg + 360) % 360
+        }
+    }
+
+    private fun saveJpegImage(image: Image) {
+        val buffer = image.planes[0].buffer
+        val bytes = ByteArray(buffer.remaining())
+        buffer.get(bytes)
+
+        val name = "AURA_${timestamp()}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DCIM}/AuraStudioShoot"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri == null) {
+            onError("Gagal membuat file JPEG")
+            return
+        }
+
+        runCatching {
+            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            onCaptureSaved("Tersimpan: $name")
+        }.onFailure {
+            resolver.delete(uri, null, null)
+            onError("Gagal menulis JPEG: ${it.localizedMessage}")
+        }
+    }
+
+    @Synchronized
+    private fun trySavePendingRaw() {
+        val image = lastRawImage ?: return
+        val result = lastRawResult ?: return
+        val chars = characteristics ?: return
+
+        lastRawImage = null
+        lastRawResult = null
+
+        val name = "AURA_${timestamp()}.dng"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DCIM}/AuraStudioShoot/RAW"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri == null) {
+            image.close()
+            onError("Gagal membuat file RAW DNG")
+            return
+        }
+
+        try {
+            DngCreator(chars, result).use { dng ->
+                resolver.openOutputStream(uri)?.use { stream ->
+                    dng.writeImage(stream, image)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            onCaptureSaved("RAW Tersimpan: $name")
+        } catch (t: Throwable) {
+            resolver.delete(uri, null, null)
+            onError("Gagal simpan DNG: ${t.localizedMessage}")
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun timestamp(): String =
+        SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+
+    private fun closeCamera() {
+        runCatching { captureSession?.close() }
+        captureSession = null
+        runCatching { cameraDevice?.close() }
+        cameraDevice = null
+        runCatching { jpegReader?.close() }
+        jpegReader = null
+        runCatching { rawReader?.close() }
+        rawReader = null
+        lastRawImage?.close()
+        lastRawImage = null
+        lastRawResult = null
+    }
+
+    private fun startBackgroundThread() {
+        if (backgroundThread != null) return
+        backgroundThread = HandlerThread("AuraCamera2Thread").also {
+            it.start()
+            backgroundHandler = Handler(it.looper)
+        }
+    }
+
+    private fun stopBackgroundThread() {
+        backgroundThread?.quitSafely()
+        runCatching { backgroundThread?.join() }
+        backgroundThread = null
+        backgroundHandler = null
+    }
+}
