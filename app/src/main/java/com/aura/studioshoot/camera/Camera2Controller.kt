@@ -21,11 +21,15 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
@@ -37,6 +41,7 @@ import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.VideoModeConfig
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.night.NightStackProcessor
 import java.text.SimpleDateFormat
@@ -49,6 +54,7 @@ class Camera2Controller(
     private val onTelemetry: (CameraTelemetry) -> Unit,
     private val onCaptureSaved: (String) -> Unit,
     private val onProcessingState: (String?) -> Unit,
+    private val onRecordingStateChanged: (Boolean) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -78,6 +84,7 @@ class Camera2Controller(
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
+    @Volatile private var currentVideoConfig: VideoModeConfig = VideoModeConfig()
     private var primaryAperture: Float = 0f
     private var lastRawResult: TotalCaptureResult? = null
     private var lastRawImage: Image? = null
@@ -88,6 +95,13 @@ class Camera2Controller(
     private var isCapturingNightBurst: Boolean = false
     private var expectedNightFrames: Int = 0
     private val nightFrames = mutableListOf<ByteArray>()
+
+    // State khusus Video Recording (MediaRecorder)
+    private var mediaRecorder: MediaRecorder? = null
+    private var videoFileDescriptor: ParcelFileDescriptor? = null
+    private var videoUri: Uri? = null
+    private var videoFileName: String = ""
+    @Volatile private var isRecording: Boolean = false
 
     private val isFrontCamera: Boolean
         get() = characteristics?.get(CameraCharacteristics.LENS_FACING) ==
@@ -104,12 +118,16 @@ class Camera2Controller(
     }
 
     fun stop() {
+        if (isRecording) {
+            stopVideoRecording()
+        }
         closeCamera()
         stopBackgroundThread()
         textureView = null
     }
 
     fun switchCamera() {
+        if (isRecording) return
         val nextId = if (currentCameraId == "0") {
             cameraManager.cameraIdList.firstOrNull { id ->
                 cameraManager.getCameraCharacteristics(id)
@@ -172,6 +190,206 @@ class Camera2Controller(
         currentBeautyConfig = config
     }
 
+    fun setVideoConfig(config: VideoModeConfig) {
+        currentVideoConfig = config
+    }
+
+    fun toggleVideoRecording(deviceRotationDeg: Int = 0) {
+        if (isRecording) {
+            stopVideoRecording()
+        } else {
+            startVideoRecording(deviceRotationDeg)
+        }
+    }
+
+    private fun startVideoRecording(deviceRotationDeg: Int) {
+        val device = cameraDevice ?: return
+        val view = textureView ?: return
+        val texture = view.surfaceTexture ?: return
+        val handler = backgroundHandler ?: return
+        val chars = characteristics ?: return
+
+        val config = currentVideoConfig
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        val supportedSizes = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+        val chosenSize = supportedSizes.firstOrNull {
+            it.width == config.resolution.width && it.height == config.resolution.height
+        } ?: supportedSizes.firstOrNull {
+            it.width == 1920 && it.height == 1080
+        } ?: supportedSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        ?: Size(1920, 1080)
+
+        videoFileName = "AURA_VID_${timestamp()}.mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, videoFileName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DCIM}/AuraStudioShoot/Video"
+                )
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri == null) {
+            onError("Gagal membuat file video")
+            return
+        }
+        videoUri = uri
+
+        runCatching {
+            val pfd = resolver.openFileDescriptor(uri, "w")
+                ?: throw IllegalStateException("FileDescriptor null")
+            videoFileDescriptor = pfd
+
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setOutputFile(pfd.fileDescriptor)
+                setVideoEncodingBitRate(config.bitrateMbps * 1_000_000)
+                setVideoFrameRate(config.fps)
+                setVideoSize(chosenSize.width, chosenSize.height)
+                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(192_000)
+                setAudioSamplingRate(48_000)
+                setOrientationHint(computeJpegOrientation(deviceRotationDeg))
+                prepare()
+            }
+            mediaRecorder = recorder
+
+            captureSession?.close()
+            captureSession = null
+
+            val previewSize = chooseOptimalPreviewSize(map.getOutputSizes(SurfaceTexture::class.java))
+            texture.setDefaultBufferSize(previewSize.width, previewSize.height)
+            val previewSurface = Surface(texture)
+            val recorderSurface = recorder.surface
+            val surfaces = listOf(previewSurface, recorderSurface)
+
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(previewSurface)
+                addTarget(recorderSurface)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
+                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(config.fps, config.fps))
+                if (config.stabilization) {
+                    set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    )
+                    if (!isFrontCamera) {
+                        set(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
+                }
+                applyZoom(this, currentZoom)
+            }
+            previewRequestBuilder = builder
+
+            val sessionCallback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    captureSession = session
+                    runCatching {
+                        session.setRepeatingRequest(builder.build(), previewCallback, handler)
+                        recorder.start()
+                        isRecording = true
+                        onRecordingStateChanged(true)
+                    }.onFailure {
+                        cleanupFailedRecording()
+                        onError("Gagal mulai rekam: ${it.localizedMessage}")
+                    }
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    cleanupFailedRecording()
+                    onError("Gagal konfigurasi sesi video")
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val configs = surfaces.map { OutputConfiguration(it) }
+                val executor = Executor { cmd -> handler.post(cmd) }
+                device.createCaptureSession(
+                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, configs, executor, sessionCallback)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(surfaces, sessionCallback, handler)
+            }
+        }.onFailure {
+            cleanupFailedRecording()
+            onError("Video gagal dimulai: ${it.localizedMessage}")
+        }
+    }
+
+    private fun stopVideoRecording() {
+        isRecording = false
+        onRecordingStateChanged(false)
+
+        val recorder = mediaRecorder
+        mediaRecorder = null
+
+        runCatching {
+            captureSession?.stopRepeating()
+            captureSession?.abortCaptures()
+        }
+
+        val savedOk = runCatching {
+            recorder?.stop()
+        }.isSuccess
+
+        runCatching { recorder?.reset() }
+        runCatching { recorder?.release() }
+        runCatching { videoFileDescriptor?.close() }
+        videoFileDescriptor = null
+
+        val uri = videoUri
+        videoUri = null
+        if (uri != null) {
+            if (savedOk) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Video.Media.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(uri, values, null, null)
+                }
+                onCaptureSaved("Video tersimpan: $videoFileName")
+            } else {
+                context.contentResolver.delete(uri, null, null)
+                onError("Rekaman terlalu singkat / gagal disimpan")
+            }
+        }
+
+        cameraDevice?.let { createPreviewSession(it) }
+    }
+
+    private fun cleanupFailedRecording() {
+        isRecording = false
+        onRecordingStateChanged(false)
+        runCatching { mediaRecorder?.release() }
+        mediaRecorder = null
+        runCatching { videoFileDescriptor?.close() }
+        videoFileDescriptor = null
+        videoUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        videoUri = null
+        cameraDevice?.let { createPreviewSession(it) }
+    }
+
     fun tapToFocus(normalizedX: Float, normalizedY: Float) {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
@@ -207,7 +425,8 @@ class Camera2Controller(
                     previewRequestBuilder?.let { b ->
                         b.set(
                             CaptureRequest.CONTROL_AF_MODE,
-                            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                            if (isRecording) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                            else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                         )
                         updateRepeatingPreview()
                     }
@@ -217,6 +436,10 @@ class Camera2Controller(
     }
 
     fun capturePhoto(deviceRotationDeg: Int = 0) {
+        if (currentProfile == CameraProfile.CINEMA) {
+            toggleVideoRecording(deviceRotationDeg)
+            return
+        }
         if (currentProfile == CameraProfile.NIGHT) {
             captureNightBurst(deviceRotationDeg)
             return
