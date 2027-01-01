@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aura.studioshoot.core.CameraHardwareInfo
@@ -41,25 +42,30 @@ fun ProbeReportScreen() {
         modifier = Modifier
             .fillMaxSize()
             .background(OledBlack)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .systemBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "AURA HARDWARE PROBE",
                     color = AuraCyan,
                     fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 report?.let {
                     Text(
                         text = "${it.manufacturer} ${it.model} • Android ${it.androidVersion}",
                         color = TextMuted,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -70,7 +76,8 @@ fun ProbeReportScreen() {
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AuraCyan,
                         contentColor = Color.Black
-                    )
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text("Salin", fontWeight = FontWeight.SemiBold)
                 }
