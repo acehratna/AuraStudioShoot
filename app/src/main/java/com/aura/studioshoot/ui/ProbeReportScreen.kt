@@ -30,7 +30,7 @@ private val AuraCyan = Color(0xFF00E5FF)
 private val TextMuted = Color(0xFF9EA7B3)
 
 @Composable
-fun ProbeReportScreen() {
+fun ProbeReportScreen(onBack: () -> Unit = {}) {
     val context = LocalContext.current
     var report by remember { mutableStateOf<DeviceProbeReport?>(null) }
 
@@ -48,8 +48,15 @@ fun ProbeReportScreen() {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            TextButton(
+                onClick = onBack,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text("←", color = AuraCyan, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "AURA HARDWARE PROBE",
