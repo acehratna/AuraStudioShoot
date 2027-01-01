@@ -29,9 +29,12 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import com.aura.studioshoot.color.VividImageProcessor
+import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.VividColorConfig
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,6 +69,8 @@ class Camera2Controller(
     private var evStepSize: Float = 0.5f
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentFormat: OutputFormat = OutputFormat.JPEG
+    @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
+    @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     private var primaryAperture: Float = 0f
     private var lastRawResult: TotalCaptureResult? = null
     private var lastRawImage: Image? = null
@@ -138,6 +143,14 @@ class Camera2Controller(
         currentFormat = format
     }
 
+    fun setProfile(profile: CameraProfile) {
+        currentProfile = profile
+    }
+
+    fun setVividConfig(config: VividColorConfig) {
+        currentVividConfig = config
+    }
+
     fun tapToFocus(normalizedX: Float, normalizedY: Float) {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
@@ -168,7 +181,6 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
             session.setRepeatingRequest(builder.build(), previewCallback, handler)
 
-            // Kembalikan ke Continuous AF setelah 3.5 detik agar kamera tetap responsif
             handler.postDelayed({
                 runCatching {
                     previewRequestBuilder?.let { b ->
@@ -479,10 +491,20 @@ class Camera2Controller(
 
     private fun saveJpegImage(image: Image) {
         val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
+        val rawBytes = ByteArray(buffer.remaining())
+        buffer.get(rawBytes)
 
-        val name = "AURA_${timestamp()}.jpg"
+        val isVivid = currentProfile == CameraProfile.VIVID
+        val finalBytes = if (isVivid) {
+            runCatching {
+                VividImageProcessor.processJpegBytes(rawBytes, currentVividConfig)
+            }.getOrDefault(rawBytes)
+        } else {
+            rawBytes
+        }
+
+        val prefix = if (isVivid) "AURA_VIVID" else "AURA"
+        val name = "${prefix}_${timestamp()}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -503,13 +525,13 @@ class Camera2Controller(
         }
 
         runCatching {
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            resolver.openOutputStream(uri)?.use { it.write(finalBytes) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
             }
-            onCaptureSaved("Tersimpan: $name")
+            onCaptureSaved(if (isVivid) "VIVID tersimpan: $name" else "Tersimpan: $name")
         }.onFailure {
             resolver.delete(uri, null, null)
             onError("Gagal menulis JPEG: ${it.localizedMessage}")
