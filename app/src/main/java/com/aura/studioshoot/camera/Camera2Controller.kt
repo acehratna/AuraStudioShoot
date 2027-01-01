@@ -29,7 +29,9 @@ import android.provider.MediaStore
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import com.aura.studioshoot.beauty.BeautyImageProcessor
 import com.aura.studioshoot.color.VividImageProcessor
+import com.aura.studioshoot.core.BeautyModeConfig
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
@@ -75,6 +77,7 @@ class Camera2Controller(
     @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
+    @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
     private var primaryAperture: Float = 0f
     private var lastRawResult: TotalCaptureResult? = null
     private var lastRawImage: Image? = null
@@ -163,6 +166,10 @@ class Camera2Controller(
 
     fun setNightConfig(config: NightModeConfig) {
         currentNightConfig = config
+    }
+
+    fun setBeautyConfig(config: BeautyModeConfig) {
+        currentBeautyConfig = config
     }
 
     fun tapToFocus(normalizedX: Float, normalizedY: Float) {
@@ -285,7 +292,6 @@ class Camera2Controller(
                     addTarget(surface)
                     set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                    // Sedikit naikkan EV untuk membantu detail bayangan di burst malam
                     set(
                         CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
                         (currentEvStep + 1).coerceIn(minEvStep, maxEvStep)
@@ -611,19 +617,26 @@ class Camera2Controller(
             return
         }
 
-        val isVivid = currentProfile == CameraProfile.VIVID
-        val finalBytes = if (isVivid) {
-            runCatching {
-                VividImageProcessor.processJpegBytes(rawBytes, currentVividConfig)
-            }.getOrDefault(rawBytes)
-        } else {
-            rawBytes
+        val (finalBytes, prefix, toastLabel) = when (currentProfile) {
+            CameraProfile.VIVID -> {
+                val out = runCatching {
+                    VividImageProcessor.processJpegBytes(rawBytes, currentVividConfig)
+                }.getOrDefault(rawBytes)
+                Triple(out, "AURA_VIVID", "VIVID tersimpan")
+            }
+            CameraProfile.BEAUTY -> {
+                val out = runCatching {
+                    BeautyImageProcessor.processJpegBytes(rawBytes, currentBeautyConfig)
+                }.getOrDefault(rawBytes)
+                Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
+            }
+            else -> Triple(rawBytes, "AURA", "Tersimpan")
         }
 
         saveJpegBytes(
             bytes = finalBytes,
-            prefix = if (isVivid) "AURA_VIVID" else "AURA",
-            toastLabel = if (isVivid) "VIVID tersimpan" else "Tersimpan"
+            prefix = prefix,
+            toastLabel = toastLabel
         )
     }
 
