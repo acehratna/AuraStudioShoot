@@ -53,6 +53,8 @@ import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.GridMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.VideoModeConfig
+import com.aura.studioshoot.core.VideoResolution
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
 import kotlinx.coroutines.delay
@@ -65,6 +67,7 @@ private val AuraCyan = Color(0xFF00E5FF)
 private val AuraAmber = Color(0xFFFFB300)
 private val AuraVivid = Color(0xFFFF5E7E)
 private val AuraBeauty = Color(0xFFFF86C8)
+private val AuraCinema = Color(0xFFFF3B5C)
 private val TextPrimary = Color(0xFFF3F6FA)
 private val TextMuted = Color(0xFF9EA7B3)
 
@@ -78,9 +81,14 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
     var beautyConfig by remember { mutableStateOf(BeautyModeConfig()) }
+    var videoConfig by remember { mutableStateOf(VideoModeConfig()) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordingSeconds by remember { mutableIntStateOf(0) }
+
     var showVividPanel by remember { mutableStateOf(false) }
     var showNightPanel by remember { mutableStateOf(false) }
     var showBeautyPanel by remember { mutableStateOf(false) }
+    var showCinemaPanel by remember { mutableStateOf(false) }
     var compareBefore by remember { mutableStateOf(false) }
 
     var outputFormat by remember { mutableStateOf(OutputFormat.JPEG) }
@@ -102,15 +110,27 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             onTelemetry = { t -> telemetry = t },
             onCaptureSaved = { msg -> statusMessage = msg },
             onProcessingState = { msg -> processingMessage = msg },
+            onRecordingStateChanged = { rec ->
+                isRecording = rec
+                if (!rec) recordingSeconds = 0
+            },
             onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
         )
     }
 
-    LaunchedEffect(activeProfile, vividConfig, nightConfig, beautyConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            delay(1000L)
+            recordingSeconds++
+        }
+    }
+
+    LaunchedEffect(activeProfile, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setVividConfig(vividConfig)
         controller.setNightConfig(nightConfig)
         controller.setBeautyConfig(beautyConfig)
+        controller.setVideoConfig(videoConfig)
         val view = textureViewRef ?: return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val matrix = when {
@@ -154,6 +174,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         CameraProfile.VIVID -> AuraVivid
         CameraProfile.NIGHT -> AuraAmber
         CameraProfile.BEAUTY -> AuraBeauty
+        CameraProfile.CINEMA -> AuraCinema
         else -> AuraCyan
     }
 
@@ -172,19 +193,34 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TopPill(
-                label = outputFormat.shortLabel,
-                active = outputFormat != OutputFormat.JPEG,
-                activeColor = AuraAmber
-            ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                val next = when (outputFormat) {
-                    OutputFormat.JPEG -> OutputFormat.RAW_DNG
-                    OutputFormat.RAW_DNG -> OutputFormat.RAW_PLUS_JPEG
-                    OutputFormat.RAW_PLUS_JPEG -> OutputFormat.JPEG
+            if (activeProfile == CameraProfile.CINEMA) {
+                TopPill(
+                    label = "${videoConfig.resolution.label} ${videoConfig.fps}F",
+                    active = showCinemaPanel,
+                    activeColor = AuraCinema
+                ) {
+                    if (!isRecording) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showCinemaPanel = !showCinemaPanel
+                        showEvSlider = false
+                        showZoomSlider = false
+                    }
                 }
-                outputFormat = next
-                controller.setOutputFormat(next)
+            } else {
+                TopPill(
+                    label = outputFormat.shortLabel,
+                    active = outputFormat != OutputFormat.JPEG,
+                    activeColor = AuraAmber
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    val next = when (outputFormat) {
+                        OutputFormat.JPEG -> OutputFormat.RAW_DNG
+                        OutputFormat.RAW_DNG -> OutputFormat.RAW_PLUS_JPEG
+                        OutputFormat.RAW_PLUS_JPEG -> OutputFormat.JPEG
+                    }
+                    outputFormat = next
+                    controller.setOutputFormat(next)
+                }
             }
 
             TopPill(
@@ -264,6 +300,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     showVividPanel = false
                     showNightPanel = false
                     showBeautyPanel = false
+                    showCinemaPanel = false
                 }
             }
 
@@ -271,7 +308,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 label = "PROBE",
                 active = false,
                 activeColor = AuraCyan,
-                onClick = onOpenProbe
+                onClick = { if (!isRecording) onOpenProbe() }
             )
         }
 
@@ -319,7 +356,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             }
 
             androidx.compose.animation.AnimatedVisibility(
-                visible = shutterFlash,
+                visible = shutterFlash && activeProfile != CameraProfile.CINEMA,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -330,31 +367,44 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 )
             }
 
-            // Floating Telemetry Pill
+            // Floating Telemetry / REC Pill
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 10.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(GlassBg)
-                    .border(0.5.dp, GlassBorder, RoundedCornerShape(50))
+                    .background(if (isRecording) AuraCinema.copy(alpha = 0.88f) else GlassBg)
+                    .border(0.5.dp, if (isRecording) AuraCinema else GlassBorder, RoundedCornerShape(50))
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
-                val apertureText = if (telemetry.aperture > 0f) {
-                    String.format(Locale.US, "f/%.2f", telemetry.aperture)
-                } else "f/--"
-                val badge = when (activeProfile) {
-                    CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
-                    CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
-                    CameraProfile.BEAUTY -> if (compareBefore) " • ORIG" else " • ${beautyConfig.preset.label}"
-                    else -> ""
+                if (isRecording) {
+                    val mins = recordingSeconds / 60
+                    val secs = recordingSeconds % 60
+                    Text(
+                        text = String.format(Locale.US, "● REC %02d:%02d • %s %dM", mins, secs, videoConfig.resolution.label, videoConfig.bitrateMbps),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                } else {
+                    val apertureText = if (telemetry.aperture > 0f) {
+                        String.format(Locale.US, "f/%.2f", telemetry.aperture)
+                    } else "f/--"
+                    val badge = when (activeProfile) {
+                        CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
+                        CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
+                        CameraProfile.BEAUTY -> if (compareBefore) " • ORIG" else " • ${beautyConfig.preset.label}"
+                        CameraProfile.CINEMA -> " • ${videoConfig.resolution.label}@${videoConfig.fps} ${videoConfig.bitrateMbps}M"
+                        else -> ""
+                    }
+                    Text(
+                        text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
-                Text(
-                    text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
-                    color = TextPrimary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
             }
 
             // Processing Pill (Night Stacking)
@@ -453,24 +503,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             VividPreset.entries.forEach { preset ->
                                 val selected = vividConfig.preset == preset
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (selected) AuraVivid else Color.Transparent)
-                                        .border(0.6.dp, if (selected) AuraVivid else GlassBorder, RoundedCornerShape(50))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            vividConfig = VividColorConfig.fromPreset(preset)
-                                            compareBefore = false
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = preset.label,
-                                        color = if (selected) Color.Black else TextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                StudioChip(preset.label, selected, AuraVivid) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    vividConfig = VividColorConfig.fromPreset(preset)
+                                    compareBefore = false
                                 }
                             }
                         }
@@ -532,24 +568,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(4, 6, 8).forEach { count ->
-                                val selected = nightConfig.frameCount == count
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (selected) AuraAmber else Color.Transparent)
-                                        .border(0.6.dp, if (selected) AuraAmber else GlassBorder, RoundedCornerShape(50))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            nightConfig = nightConfig.copy(frameCount = count)
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = "${count}F",
-                                        color = if (selected) Color.Black else TextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                StudioChip("${count}F", nightConfig.frameCount == count, AuraAmber) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    nightConfig = nightConfig.copy(frameCount = count)
                                 }
                             }
                         }
@@ -582,25 +603,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             BeautyPreset.entries.forEach { preset ->
-                                val selected = beautyConfig.preset == preset
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (selected) AuraBeauty else Color.Transparent)
-                                        .border(0.6.dp, if (selected) AuraBeauty else GlassBorder, RoundedCornerShape(50))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            beautyConfig = BeautyModeConfig.fromPreset(preset)
-                                            compareBefore = false
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = preset.label,
-                                        color = if (selected) Color.Black else TextPrimary,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                StudioChip(preset.label, beautyConfig.preset == preset, AuraBeauty) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    beautyConfig = BeautyModeConfig.fromPreset(preset)
+                                    compareBefore = false
                                 }
                             }
                         }
@@ -628,6 +634,68 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                     StudioMiniSlider("CLARITY", beautyConfig.clarity, AuraCyan) {
                         beautyConfig = beautyConfig.copy(clarity = it)
+                    }
+                }
+            }
+
+            // Cinema Video Studio Panel
+            AnimatedVisibility(visible = activeProfile == CameraProfile.CINEMA && showCinemaPanel && !isRecording) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, AuraCinema.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("RES", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            VideoResolution.entries.forEach { res ->
+                                StudioChip(res.label, videoConfig.resolution == res, AuraCinema) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    videoConfig = videoConfig.copy(resolution = res)
+                                }
+                            }
+                        }
+                        Text("FPS", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(24, 30).forEach { fps ->
+                                StudioChip("$fps", videoConfig.fps == fps, AuraCinema) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    videoConfig = videoConfig.copy(fps = fps)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("BITRATE", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(12, 25, 50).forEach { mb ->
+                                StudioChip("${mb}M", videoConfig.bitrateMbps == mb, AuraCinema) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    videoConfig = videoConfig.copy(bitrateMbps = mb)
+                                }
+                            }
+                        }
+                        StudioChip(
+                            label = if (videoConfig.stabilization) "OIS+EIS" else "NO STAB",
+                            selected = videoConfig.stabilization,
+                            color = AuraCyan
+                        ) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            videoConfig = videoConfig.copy(stabilization = !videoConfig.stabilization)
+                        }
                     }
                 }
             }
@@ -769,11 +837,12 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         CameraProfile.VIVID -> AuraVivid
                         CameraProfile.NIGHT -> AuraAmber
                         CameraProfile.BEAUTY -> AuraBeauty
+                        CameraProfile.CINEMA -> AuraCinema
                         else -> AuraCyan
                     }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.clickable(enabled = !isRecording) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             when (profile) {
                                 CameraProfile.NATURAL -> {
@@ -781,6 +850,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     showVividPanel = false
                                     showNightPanel = false
                                     showBeautyPanel = false
+                                    showCinemaPanel = false
                                     compareBefore = false
                                 }
                                 CameraProfile.VIVID -> {
@@ -792,6 +862,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         showVividPanel = true
                                         showNightPanel = false
                                         showBeautyPanel = false
+                                        showCinemaPanel = false
                                     }
                                 }
                                 CameraProfile.NIGHT -> {
@@ -803,6 +874,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         showNightPanel = true
                                         showVividPanel = false
                                         showBeautyPanel = false
+                                        showCinemaPanel = false
                                     }
                                 }
                                 CameraProfile.BEAUTY -> {
@@ -814,14 +886,20 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         showBeautyPanel = true
                                         showVividPanel = false
                                         showNightPanel = false
+                                        showCinemaPanel = false
                                     }
                                 }
-                                else -> {
-                                    Toast.makeText(
-                                        context,
-                                        "Mode ${profile.label} masuk tahap berikutnya.",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                CameraProfile.CINEMA -> {
+                                    if (activeProfile == CameraProfile.CINEMA) {
+                                        showCinemaPanel = !showCinemaPanel
+                                    } else {
+                                        activeProfile = profile
+                                        compareBefore = false
+                                        showCinemaPanel = true
+                                        showVividPanel = false
+                                        showNightPanel = false
+                                        showBeautyPanel = false
+                                    }
                                 }
                             }
                         }
@@ -843,7 +921,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
-            // Shutter Row
+            // Shutter / Record Row
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -857,25 +935,35 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .clip(CircleShape)
                         .background(GlassBg)
                         .border(1.dp, GlassBorder, CircleShape)
-                        .clickable {
+                        .clickable(enabled = !isRecording) {
                             runCatching {
                                 val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    type = "image/*"
-                                    data = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                                    type = if (activeProfile == CameraProfile.CINEMA) "video/*" else "image/*"
+                                    data = if (activeProfile == CameraProfile.CINEMA) {
+                                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                                    } else {
+                                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                                    }
                                 }
                                 context.startActivity(intent)
                             }
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("IMG", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (activeProfile == CameraProfile.CINEMA) "VID" else "IMG",
+                        color = TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
 
                 val shutterScale by animateFloatAsState(
-                    targetValue = if (shutterFlash) 0.9f else 1f,
+                    targetValue = if (shutterFlash && activeProfile != CameraProfile.CINEMA) 0.9f else 1f,
                     label = "shutterScale"
                 )
                 val innerColor = when {
+                    activeProfile == CameraProfile.CINEMA -> AuraCinema
                     outputFormat == OutputFormat.RAW_DNG -> AuraAmber
                     activeProfile == CameraProfile.VIVID -> AuraVivid
                     activeProfile == CameraProfile.NIGHT -> AuraAmber
@@ -888,15 +976,31 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .scale(shutterScale)
                         .clip(CircleShape)
                         .border(3.5.dp, Color.White, CircleShape)
-                        .padding(6.dp)
-                        .clip(CircleShape)
-                        .background(innerColor)
                         .clickable(enabled = processingMessage == null) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            shutterFlash = true
+                            if (activeProfile != CameraProfile.CINEMA) {
+                                shutterFlash = true
+                            }
                             controller.capturePhoto(0)
-                        }
-                )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isRecording) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(AuraCinema)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .background(innerColor)
+                        )
+                    }
+                }
 
                 Box(
                     modifier = Modifier
@@ -904,7 +1008,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         .clip(CircleShape)
                         .background(GlassBg)
                         .border(1.dp, GlassBorder, CircleShape)
-                        .clickable {
+                        .clickable(enabled = !isRecording) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             currentZoom = 1f
                             evStep = 0
@@ -916,6 +1020,30 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StudioChip(
+    label: String,
+    selected: Boolean,
+    color: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) color else Color.Transparent)
+            .border(0.6.dp, if (selected) color else GlassBorder, RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.Black else TextPrimary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
