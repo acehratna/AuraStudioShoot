@@ -152,20 +152,33 @@ class Camera2Controller(
 
     fun start(view: TextureView) {
         textureView = view
+        view.surfaceTextureListener = surfaceTextureListener
         startBackgroundThread()
-        if (view.isAvailable) {
+        if (view.isAvailable && cameraDevice == null) {
             openCamera(currentCameraId)
-        } else {
-            view.surfaceTextureListener = surfaceTextureListener
         }
     }
 
-    fun stop() {
+    fun resume() {
+        val view = textureView ?: return
+        startBackgroundThread()
+        if (view.isAvailable && cameraDevice == null) {
+            openCamera(currentCameraId)
+        } else if (cameraDevice != null && captureSession == null) {
+            createPreviewSession(cameraDevice!!)
+        }
+    }
+
+    fun pause() {
         if (isRecording) {
             stopVideoRecording()
         }
         closeCamera()
         stopBackgroundThread()
+    }
+
+    fun stop() {
+        pause()
         textureView = null
     }
 
@@ -801,7 +814,6 @@ class Camera2Controller(
                     applyZoom(this, currentZoom)
                     applyProControls(this, isCapture = true)
                     if (mode == MfnrHdrMode.HDR) {
-                        // Untuk HDR pastikan AE compensation aktif agar bracketing bekerja
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                         set(
                             CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
@@ -1064,7 +1076,9 @@ class Camera2Controller(
 
     private val surfaceTextureListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-            openCamera(currentCameraId)
+            if (cameraDevice == null) {
+                openCamera(currentCameraId)
+            }
         }
         override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
