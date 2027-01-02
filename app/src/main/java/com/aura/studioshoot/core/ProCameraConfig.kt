@@ -36,6 +36,13 @@ enum class PictureStyle(val label: String) {
     MONO("MONO")
 }
 
+enum class DriveMode(val label: String, val frames: Int) {
+    SINGLE("S", 1),
+    BURST_5("B5", 5),
+    BURST_10("B10", 10),
+    AEB_3("AEB", 3)
+}
+
 data class ProCameraConfig(
     val isoAuto: Boolean = true,
     val isoValue: Int = 100,
@@ -46,9 +53,12 @@ data class ProCameraConfig(
     val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val meteringMode: MeteringMode = MeteringMode.MATRIX,
     val timerMode: TimerMode = TimerMode.OFF,
+    val driveMode: DriveMode = DriveMode.SINGLE,
     val pictureStyle: PictureStyle = PictureStyle.STANDARD,
     val showHistogram: Boolean = true,
     val showLevel: Boolean = true,
+    val showPeaking: Boolean = false,
+    val showZebra: Boolean = false,
     val aeAfLocked: Boolean = false,
     val ispMode: IspQualityMode = IspQualityMode.HQ
 )
