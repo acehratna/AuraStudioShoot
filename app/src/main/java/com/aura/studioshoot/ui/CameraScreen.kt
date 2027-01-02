@@ -17,7 +17,6 @@ import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.TextureView
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -738,7 +737,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     FocusReticle(pt, if (proConfig.aeAfLocked) AuraAmber else accentColor)
                 }
 
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = shutterFlash && activeProfile != CameraProfile.CINEMA,
                     enter = fadeIn(),
                     exit = fadeOut()
@@ -905,7 +904,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // PRO DSLR Engine Panel (NATURAL)
-                AnimatedVisibility(visible = activeProfile == CameraProfile.NATURAL && showProPanel) {
+                androidx.compose.animation.AnimatedVisibility(visible = activeProfile == CameraProfile.NATURAL && showProPanel) {
                     val safeShutterStops = remember(hwCaps) {
                         SHUTTER_STOPS_NS.filter { it in hwCaps.minShutterNs..hwCaps.maxShutterNs }
                             .ifEmpty { listOf(16_666_666L) }
@@ -987,7 +986,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             }
                         }
 
-                                                // 5 Slider Tuning Manual DslrUltraConfig
+                        // 5 Slider Tuning Manual DslrUltraConfig
                         androidx.compose.animation.AnimatedVisibility(visible = showDslrTune && dslrConfig.enabled) {
                             Column(
                                 modifier = Modifier
@@ -1015,7 +1014,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 }
                             }
                         }
-
 
                         // ISO Row
                         Row(
@@ -1192,7 +1190,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // Vivid Studio Panel
-                AnimatedVisibility(visible = activeProfile == CameraProfile.VIVID && showVividPanel) {
+                androidx.compose.animation.AnimatedVisibility(visible = activeProfile == CameraProfile.VIVID && showVividPanel) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1230,7 +1228,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // Night Studio Panel
-                AnimatedVisibility(visible = activeProfile == CameraProfile.NIGHT && showNightPanel) {
+                androidx.compose.animation.AnimatedVisibility(visible = activeProfile == CameraProfile.NIGHT && showNightPanel) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1260,7 +1258,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // Beauty Studio Panel
-                AnimatedVisibility(visible = activeProfile == CameraProfile.BEAUTY && showBeautyPanel) {
+                androidx.compose.animation.AnimatedVisibility(visible = activeProfile == CameraProfile.BEAUTY && showBeautyPanel) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1296,7 +1294,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // Cinema Video Studio Panel
-                AnimatedVisibility(visible = activeProfile == CameraProfile.CINEMA && showCinemaPanel && !isRecording) {
+                androidx.compose.animation.AnimatedVisibility(visible = activeProfile == CameraProfile.CINEMA && showCinemaPanel && !isRecording) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1378,7 +1376,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // EV Slider
-                AnimatedVisibility(visible = showEvSlider) {
+                androidx.compose.animation.AnimatedVisibility(visible = showEvSlider) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1409,7 +1407,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 // Zoom Slider
-                AnimatedVisibility(visible = showZoomSlider) {
+                androidx.compose.animation.AnimatedVisibility(visible = showZoomSlider) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
