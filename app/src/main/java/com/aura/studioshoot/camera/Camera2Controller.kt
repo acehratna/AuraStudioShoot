@@ -52,7 +52,6 @@ import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.night.NightStackProcessor
 import com.aura.studioshoot.studio.AuraDslrEngine
-import com.aura.studioshoot.studio.AuraPhotoEngine
 import com.aura.studioshoot.studio.AuraVideoEngine
 import com.aura.studioshoot.studio.DslrUltraConfig
 import com.aura.studioshoot.studio.ExifPreserver
@@ -75,7 +74,8 @@ class Camera2Controller(
     private val onBurstReady: (List<ByteArray>) -> Unit,
     private val onStudioPhotoReady: (ByteArray) -> Unit,
     private val onRecordingStateChanged: (Boolean) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onLastPhotoUri: (Uri) -> Unit = {}
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val saveExecutor = Executors.newFixedThreadPool(2)
@@ -1282,6 +1282,7 @@ class Camera2Controller(
                 resolver.update(uri, values, null, null)
             }
             onCaptureSaved("$toastLabel: $name")
+            onLastPhotoUri(uri)
         }.onFailure {
             resolver.delete(uri, null, null)
             onError("Gagal menulis JPEG: ${it.localizedMessage}")
