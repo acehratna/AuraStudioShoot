@@ -45,7 +45,6 @@ import com.aura.studioshoot.core.IspQualityMode
 import com.aura.studioshoot.core.MeteringMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
-import com.aura.studioshoot.core.PictureStyle
 import com.aura.studioshoot.core.ProCameraConfig
 import com.aura.studioshoot.core.ProHardwareCaps
 import com.aura.studioshoot.core.VideoModeConfig
@@ -231,10 +230,8 @@ class Camera2Controller(
         val style = currentProConfig.pictureStyle
         saveExecutor.execute {
             selected.forEachIndexed { idx, bytes ->
-                val out = if (style != PictureStyle.STANDARD) {
-                    runCatching { PictureStyleProcessor.processJpegBytes(bytes, style) }
-                        .getOrDefault(bytes)
-                } else bytes
+                val out = runCatching { PictureStyleProcessor.processJpegBytes(bytes, style) }
+                    .getOrDefault(bytes)
                 saveJpegBytes(out, "AURA_BURST_${idx + 1}", "Tersimpan ${idx + 1}/${selected.size}")
             }
             onCaptureSaved("${selected.size} foto pilihan tersimpan!")
@@ -245,7 +242,7 @@ class Camera2Controller(
         val pro = currentProConfig
         val useManual = currentProfile == CameraProfile.NATURAL
 
-        // 1. ISP Noise Reduction & Edge Sharpening
+        // 1. ISP Noise Reduction, Edge Sharpening, Tonemap & Lens Shading
         if (useManual) {
             val nrMode = when (pro.ispMode) {
                 IspQualityMode.HQ -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
@@ -259,9 +256,15 @@ class Camera2Controller(
             }
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
             builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
         } else if (isCapture) {
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
         }
 
         // 2. AE/AF Lock
@@ -599,7 +602,7 @@ class Camera2Controller(
 
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-            builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
+            builder.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
 
             applyZoom(builder, currentZoom)
@@ -1098,10 +1101,9 @@ class Camera2Controller(
                     Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
                 }
                 else -> {
-                    val out = if (styleSnapshot != PictureStyle.STANDARD) {
-                        runCatching { PictureStyleProcessor.processJpegBytes(rawBytes, styleSnapshot) }
-                            .getOrDefault(rawBytes)
-                    } else rawBytes
+                    val out = runCatching {
+                        PictureStyleProcessor.processJpegBytes(rawBytes, styleSnapshot)
+                    }.getOrDefault(rawBytes)
                     Triple(out, "AURA_PRO", "PRO ${styleSnapshot.label} tersimpan")
                 }
             }
