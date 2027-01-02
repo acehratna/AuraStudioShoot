@@ -39,6 +39,7 @@ import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.BeautyModeConfig
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
+import com.aura.studioshoot.core.DriveMode
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.IspQualityMode
 import com.aura.studioshoot.core.MeteringMode
@@ -55,6 +56,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 class Camera2Controller(
     private val context: Context,
@@ -62,10 +64,12 @@ class Camera2Controller(
     private val onHardwareCaps: (ProHardwareCaps) -> Unit,
     private val onCaptureSaved: (String) -> Unit,
     private val onProcessingState: (String?) -> Unit,
+    private val onBurstReady: (List<ByteArray>) -> Unit,
     private val onRecordingStateChanged: (Boolean) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val saveExecutor = Executors.newFixedThreadPool(2)
 
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
@@ -105,6 +109,12 @@ class Camera2Controller(
     private var isCapturingNightBurst: Boolean = false
     private var expectedNightFrames: Int = 0
     private val nightFrames = mutableListOf<ByteArray>()
+
+    // State khusus Sony-Style Continuous Burst & AEB
+    private val burstBufferLock = Any()
+    private var isCapturingDriveBurst: Boolean = false
+    private var expectedDriveFrames: Int = 0
+    private val driveFrames = mutableListOf<ByteArray>()
 
     // State khusus Video Recording (MediaRecorder)
     private var mediaRecorder: MediaRecorder? = null
@@ -213,6 +223,21 @@ class Camera2Controller(
         if (!isRecording) {
             applyProControls(builder, isCapture = false)
             updateRepeatingPreview()
+        }
+    }
+
+    fun saveSelectedBurstFrames(selected: List<ByteArray>) {
+        if (selected.isEmpty()) return
+        val style = currentProConfig.pictureStyle
+        saveExecutor.execute {
+            selected.forEachIndexed { idx, bytes ->
+                val out = if (style != PictureStyle.STANDARD) {
+                    runCatching { PictureStyleProcessor.processJpegBytes(bytes, style) }
+                        .getOrDefault(bytes)
+                } else bytes
+                saveJpegBytes(out, "AURA_BURST_${idx + 1}", "Tersimpan ${idx + 1}/${selected.size}")
+            }
+            onCaptureSaved("${selected.size} foto pilihan tersimpan!")
         }
     }
 
@@ -461,10 +486,7 @@ class Camera2Controller(
             captureSession?.abortCaptures()
         }
 
-        val savedOk = runCatching {
-            recorder?.stop()
-        }.isSuccess
-
+        val savedOk = runCatching { recorder?.stop() }.isSuccess
         runCatching { recorder?.reset() }
         runCatching { recorder?.release() }
         runCatching { videoFileDescriptor?.close() }
@@ -475,9 +497,7 @@ class Camera2Controller(
         if (uri != null) {
             if (savedOk) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Video.Media.IS_PENDING, 0)
-                    }
+                    val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
                     context.contentResolver.update(uri, values, null, null)
                 }
                 onCaptureSaved("Video tersimpan: $videoFileName")
@@ -486,7 +506,6 @@ class Camera2Controller(
                 onError("Rekaman terlalu singkat / gagal disimpan")
             }
         }
-
         cameraDevice?.let { createPreviewSession(it) }
     }
 
@@ -560,6 +579,10 @@ class Camera2Controller(
             captureNightBurst(deviceRotationDeg)
             return
         }
+        if (currentProfile == CameraProfile.NATURAL && currentProConfig.driveMode != DriveMode.SINGLE) {
+            captureDriveBurst(currentProConfig.driveMode, deviceRotationDeg)
+            return
+        }
 
         val device = cameraDevice ?: return
         val session = captureSession ?: return
@@ -575,6 +598,7 @@ class Camera2Controller(
             if (captureRaw) rawReader?.surface?.let { builder.addTarget(it) }
 
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
             builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
 
@@ -603,6 +627,92 @@ class Camera2Controller(
             }, handler)
         }.onFailure {
             onError("Gagal memotret: ${it.localizedMessage}")
+        }
+    }
+
+    private fun captureDriveBurst(mode: DriveMode, deviceRotationDeg: Int) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val handler = backgroundHandler ?: return
+        val surface = jpegReader?.surface ?: return
+
+        synchronized(burstBufferLock) {
+            if (isCapturingDriveBurst) return
+            isCapturingDriveBurst = true
+            expectedDriveFrames = mode.frames
+            driveFrames.clear()
+        }
+
+        val label = if (mode == DriveMode.AEB_3) "AEB -1/0/+1 EV" else "BURST ${mode.frames}F"
+        onProcessingState("$label: Menangkap...")
+
+        runCatching {
+            val requests = if (mode == DriveMode.AEB_3) {
+                listOf(-2, 0, 2).map { offset ->
+                    device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(surface)
+                        set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
+                        applyZoom(this, currentZoom)
+                        applyProControls(this, isCapture = true)
+                        set(
+                            CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                            (currentEvStep + offset).coerceIn(minEvStep, maxEvStep)
+                        )
+                    }.build()
+                }
+            } else {
+                List(mode.frames) {
+                    device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(surface)
+                        set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
+                        set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                        set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+                        applyZoom(this, currentZoom)
+                        applyProControls(this, isCapture = true)
+                    }.build()
+                }
+            }
+
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    finalizeDriveBurstIfReady(force = true)
+                }
+            }, handler)
+        }.onFailure {
+            synchronized(burstBufferLock) {
+                isCapturingDriveBurst = false
+                driveFrames.clear()
+            }
+            onProcessingState(null)
+            onError("Gagal Burst: ${it.localizedMessage}")
+        }
+    }
+
+    private fun finalizeDriveBurstIfReady(force: Boolean = false) {
+        val frames: List<ByteArray>
+        synchronized(burstBufferLock) {
+            if (!isCapturingDriveBurst) return
+            if (!force && driveFrames.size < expectedDriveFrames) {
+                onProcessingState("Menangkap ${driveFrames.size}/$expectedDriveFrames...")
+                return
+            }
+            isCapturingDriveBurst = false
+            frames = driveFrames.toList()
+            driveFrames.clear()
+        }
+        onProcessingState(null)
+        if (frames.isNotEmpty()) {
+            onBurstReady(frames)
+        } else {
+            onError("Tidak ada frame yang tertangkap")
         }
     }
 
@@ -682,7 +792,7 @@ class Camera2Controller(
         }
 
         onProcessingState("NIGHT: Menggabungkan ${framesToProcess.size} frame...")
-        Thread {
+        saveExecutor.execute {
             val stacked = runCatching {
                 NightStackProcessor.stackAndEnhance(framesToProcess, configSnapshot)
             }.getOrNull()
@@ -692,14 +802,13 @@ class Camera2Controller(
             } else {
                 onError("Gagal memproses stacking malam")
             }
-        }.start()
+        }
     }
 
     private val surfaceTextureListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
             openCamera(currentCameraId)
         }
-
         override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
@@ -715,7 +824,6 @@ class Camera2Controller(
             primaryAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
                 ?.firstOrNull() ?: 0f
 
-            // Baca kemampuan Pro Manual asli perangkat
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val supportsManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -749,7 +857,8 @@ class Camera2Controller(
                 ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: Size(1920, 1080)
 
-            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 8).apply {
+            // Buffer 12 slot agar Burst 10 frame super cepat tidak pernah drop!
+            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 12).apply {
                 setOnImageAvailableListener({ reader ->
                     val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                     try {
@@ -785,12 +894,10 @@ class Camera2Controller(
             cameraDevice = camera
             createPreviewSession(camera)
         }
-
         override fun onDisconnected(camera: CameraDevice) {
             camera.close()
             cameraDevice = null
         }
-
         override fun onError(camera: CameraDevice, error: Int) {
             camera.close()
             cameraDevice = null
@@ -830,7 +937,6 @@ class Camera2Controller(
                     captureSession = session
                     updateRepeatingPreview()
                 }
-
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     onError("Gagal konfigurasi sesi kamera")
                 }
@@ -839,13 +945,9 @@ class Camera2Controller(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = surfaces.map { OutputConfiguration(it) }
                 val executor = Executor { cmd -> handler.post(cmd) }
-                val sessionConfig = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    configs,
-                    executor,
-                    sessionCallback
+                camera.createCaptureSession(
+                    SessionConfiguration(SessionConfiguration.SESSION_REGULAR, configs, executor, sessionCallback)
                 )
-                camera.createCaptureSession(sessionConfig)
             } else {
                 @Suppress("DEPRECATION")
                 camera.createCaptureSession(surfaces, sessionCallback, handler)
@@ -955,47 +1057,56 @@ class Camera2Controller(
         val rawBytes = ByteArray(buffer.remaining())
         buffer.get(rawBytes)
 
+        val driveActive = synchronized(burstBufferLock) {
+            if (isCapturingDriveBurst) {
+                driveFrames.add(rawBytes)
+                true
+            } else false
+        }
+        if (driveActive) {
+            finalizeDriveBurstIfReady()
+            return
+        }
+
         val nightActive = synchronized(nightBufferLock) {
             if (isCapturingNightBurst) {
                 nightFrames.add(rawBytes)
                 true
             } else false
         }
-
         if (nightActive) {
             finalizeNightBurstIfReady()
             return
         }
 
-        val (finalBytes, prefix, toastLabel) = when (currentProfile) {
-            CameraProfile.VIVID -> {
-                val out = runCatching {
-                    VividImageProcessor.processJpegBytes(rawBytes, currentVividConfig)
-                }.getOrDefault(rawBytes)
-                Triple(out, "AURA_VIVID", "VIVID tersimpan")
-            }
-            CameraProfile.BEAUTY -> {
-                val out = runCatching {
-                    BeautyImageProcessor.processJpegBytes(rawBytes, currentBeautyConfig)
-                }.getOrDefault(rawBytes)
-                Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
-            }
-            else -> {
-                val style = currentProConfig.pictureStyle
-                val out = if (style != PictureStyle.STANDARD) {
-                    runCatching {
-                        PictureStyleProcessor.processJpegBytes(rawBytes, style)
-                    }.getOrDefault(rawBytes)
-                } else rawBytes
-                Triple(out, "AURA_PRO", "PRO ${style.label} tersimpan")
-            }
-        }
+        // Proses & Simpan secara ASYNC di thread pool agar shutter tidak pernah lag!
+        val profileSnapshot = currentProfile
+        val vividSnapshot = currentVividConfig
+        val beautySnapshot = currentBeautyConfig
+        val styleSnapshot = currentProConfig.pictureStyle
 
-        saveJpegBytes(
-            bytes = finalBytes,
-            prefix = prefix,
-            toastLabel = toastLabel
-        )
+        saveExecutor.execute {
+            val (finalBytes, prefix, toastLabel) = when (profileSnapshot) {
+                CameraProfile.VIVID -> {
+                    val out = runCatching { VividImageProcessor.processJpegBytes(rawBytes, vividSnapshot) }
+                        .getOrDefault(rawBytes)
+                    Triple(out, "AURA_VIVID", "VIVID tersimpan")
+                }
+                CameraProfile.BEAUTY -> {
+                    val out = runCatching { BeautyImageProcessor.processJpegBytes(rawBytes, beautySnapshot) }
+                        .getOrDefault(rawBytes)
+                    Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
+                }
+                else -> {
+                    val out = if (styleSnapshot != PictureStyle.STANDARD) {
+                        runCatching { PictureStyleProcessor.processJpegBytes(rawBytes, styleSnapshot) }
+                            .getOrDefault(rawBytes)
+                    } else rawBytes
+                    Triple(out, "AURA_PRO", "PRO ${styleSnapshot.label} tersimpan")
+                }
+            }
+            saveJpegBytes(finalBytes, prefix, toastLabel)
+        }
     }
 
     private fun saveJpegBytes(bytes: ByteArray, prefix: String, toastLabel: String) {
