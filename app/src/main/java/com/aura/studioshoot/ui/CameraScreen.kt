@@ -11,6 +11,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.provider.MediaStore
+import android.view.OrientationEventListener
 import android.view.TextureView
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -125,6 +126,7 @@ private fun formatShutterNs(ns: Long): String {
 fun CameraScreen(onOpenProbe: () -> Unit) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    var deviceRotationDeg by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
@@ -204,6 +206,28 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             sensorManager.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI)
         }
         onDispose { sensorManager.unregisterListener(listener) }
+    }
+
+    // OrientationEventListener untuk rotasi foto landscape/portrait yang presisi (0/90/180/270)
+    DisposableEffect(context) {
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val snapped = when (orientation) {
+                    in 45..134 -> 90
+                    in 135..224 -> 180
+                    in 225..314 -> 270
+                    else -> 0
+                }
+                if (snapped != deviceRotationDeg) {
+                    deviceRotationDeg = snapped
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        }
+        onDispose { listener.disable() }
     }
 
     // Sampler Histogram + Focus Peaking + Zebra super ringan (48x36 px tiap 220ms)
@@ -537,10 +561,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                 )
 
-                // Exact Aspect Ratio Frame Mask (tanpa merusak buffer TextureView)
+                // Exact Aspect Ratio Frame Mask (termasuk FULL 9:20, tanpa merusak buffer TextureView)
                 if (activeProfile == CameraProfile.NATURAL &&
-                    dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4 &&
-                    dslrConfig.aspectRatio != AspectRatioMode.FULL
+                    dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4
                 ) {
                     AspectRatioMaskOverlay(dslrConfig.aspectRatio)
                 }
@@ -1442,11 +1465,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                         }
                                         countdownSec = 0
                                         shutterFlash = true
-                                        controller.capturePhoto(0)
+                                        controller.capturePhoto(deviceRotationDeg)
                                     }
                                 } else {
                                     if (activeProfile != CameraProfile.CINEMA) shutterFlash = true
-                                    controller.capturePhoto(0)
+                                    controller.capturePhoto(deviceRotationDeg)
                                 }
                             },
                         contentAlignment = Alignment.Center
@@ -1525,7 +1548,7 @@ private fun AspectRatioMaskOverlay(mode: AspectRatioMode) {
             drawLine(lineColor, Offset(0f, barH), Offset(size.width, barH), stroke)
             drawLine(lineColor, Offset(0f, size.height - barH), Offset(size.width, size.height - barH), stroke)
         } else {
-            // Pillarbox kiri & kanan (9:16)
+            // Pillarbox kiri & kanan (9:16, FULL 9:20)
             val activeW = size.height * targetRatio
             val barW = ((size.width - activeW) / 2f).coerceAtLeast(0f)
             drawRect(maskColor, Offset.Zero, Size(barW, size.height))
