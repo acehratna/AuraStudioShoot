@@ -55,6 +55,8 @@ import com.aura.studioshoot.studio.AuraDslrEngine
 import com.aura.studioshoot.studio.AuraVideoEngine
 import com.aura.studioshoot.studio.DslrUltraConfig
 import com.aura.studioshoot.studio.ExifPreserver
+import com.aura.studioshoot.studio.MfnrHdrMode
+import com.aura.studioshoot.studio.MfnrHdrProcessor
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioRecipe
 import com.aura.studioshoot.studio.StudioWorkflowMode
@@ -103,6 +105,7 @@ class Camera2Controller(
     private var currentFormat: OutputFormat = OutputFormat.JPEG
     @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
     @Volatile private var currentWorkflowMode: StudioWorkflowMode = StudioWorkflowMode.AUTO
+    @Volatile private var currentMfnrHdrMode: MfnrHdrMode = MfnrHdrMode.OFF
     @Volatile private var currentDslrConfig: DslrUltraConfig = DslrUltraConfig()
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
@@ -127,6 +130,13 @@ class Camera2Controller(
     private var isCapturingDriveBurst: Boolean = false
     private var expectedDriveFrames: Int = 0
     private val driveFrames = mutableListOf<ByteArray>()
+
+    // State khusus 3-Frame MFNR / Auto HDR (Mode Normal)
+    private val mfnrBufferLock = Any()
+    private var isCapturingMfnr: Boolean = false
+    private var activeMfnrMode: MfnrHdrMode = MfnrHdrMode.OFF
+    private val expectedMfnrFrames: Int = 3
+    private val mfnrFrames = mutableListOf<ByteArray>()
 
     // State khusus Video Recording (MediaRecorder + GPU Staging)
     private var mediaRecorder: MediaRecorder? = null
@@ -211,6 +221,10 @@ class Camera2Controller(
         currentWorkflowMode = mode
     }
 
+    fun setMfnrHdrMode(mode: MfnrHdrMode) {
+        currentMfnrHdrMode = mode
+    }
+
     fun setDslrUltraConfig(config: DslrUltraConfig) {
         currentDslrConfig = config
     }
@@ -251,9 +265,6 @@ class Camera2Controller(
         }
     }
 
-    /**
-     * Memetakan PictureStyle di UI ke Preset Aura Studio Engine.
-     */
     fun mapStyleToStudioPreset(style: PictureStyle): StudioPreset = when (style) {
         PictureStyle.STANDARD -> StudioPreset.SONY_ALPHA
         PictureStyle.LANDSCAPE -> StudioPreset.CINEMA_TEAL
@@ -262,9 +273,6 @@ class Camera2Controller(
         PictureStyle.MONO -> StudioPreset.NOIR_MONO
     }
 
-    /**
-     * Dipanggil ketika user menekan SIMPAN di layar StudioEditorScreen.
-     */
     fun exportMasteredPhoto(rawBytes: ByteArray, recipe: StudioRecipe) {
         val dslrSnapshot = currentDslrConfig
         onProcessingState("STUDIO DSLR: Mastering resolusi penuh...")
@@ -303,11 +311,8 @@ class Camera2Controller(
         val pro = currentProConfig
         val useManual = currentProfile == CameraProfile.NATURAL
 
-        // 1. ISP Noise Reduction, Edge Sharpening, Tonemap & Lens Shading
         if (useManual) {
             val nrMode = if (isCapture && currentDslrConfig.enabled && pro.ispMode == IspQualityMode.HQ) {
-                // Gunakan FAST agar HAL pabrikan tidak menggosok detail secara berlebihan;
-                // pembersihan noise warna dilakukan oleh AuraDslrEngine.
                 CameraMetadata.NOISE_REDUCTION_MODE_FAST
             } else {
                 when (pro.ispMode) {
@@ -338,10 +343,8 @@ class Camera2Controller(
             builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
         }
 
-        // 2. AE/AF Lock
         builder.set(CaptureRequest.CONTROL_AE_LOCK, useManual && pro.aeAfLocked)
 
-        // 3. Manual ISO / Shutter Speed (Exposure)
         if (useManual && (!pro.isoAuto || !pro.shutterAuto) && currentCaps.supportsManualSensor) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             val safeIso = pro.isoValue.coerceIn(currentCaps.minIso, currentCaps.maxIso)
@@ -353,7 +356,6 @@ class Camera2Controller(
             applyFlashMode(builder, currentFlashMode, isCapture)
         }
 
-        // 4. Manual Focus
         if (useManual && !pro.focusAuto && currentCaps.supportsManualFocus) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             builder.set(
@@ -364,7 +366,6 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
-        // 5. White Balance DSLR (pakai mode HAL agar matriks warna ISP tetap akurat)
         if (useManual) {
             val awbMode = when (pro.wbPreset) {
                 WhiteBalancePreset.AUTO -> CameraMetadata.CONTROL_AWB_MODE_AUTO
@@ -380,7 +381,6 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         }
 
-        // 6. Metering Mode DSLR (Matrix / Center / Spot)
         if (useManual && !pro.aeAfLocked) {
             sensorActiveArray?.let { arr ->
                 val cx = arr.width() / 2
@@ -719,6 +719,13 @@ class Camera2Controller(
             captureDriveBurst(currentProConfig.driveMode, deviceRotationDeg)
             return
         }
+        if (currentProfile == CameraProfile.NATURAL &&
+            currentFormat == OutputFormat.JPEG &&
+            currentMfnrHdrMode != MfnrHdrMode.OFF
+        ) {
+            captureMfnrHdr(currentMfnrHdrMode, deviceRotationDeg)
+            return
+        }
 
         val device = cameraDevice ?: return
         val session = captureSession ?: return
@@ -763,6 +770,120 @@ class Camera2Controller(
             }, handler)
         }.onFailure {
             onError("Gagal memotret: ${it.localizedMessage}")
+        }
+    }
+
+    private fun captureMfnrHdr(mode: MfnrHdrMode, deviceRotationDeg: Int) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val handler = backgroundHandler ?: return
+        val surface = jpegReader?.surface ?: return
+
+        synchronized(mfnrBufferLock) {
+            if (isCapturingMfnr) return
+            isCapturingMfnr = true
+            activeMfnrMode = mode
+            mfnrFrames.clear()
+        }
+
+        val label = if (mode == MfnrHdrMode.HDR) "AUTO HDR 3F" else "MFNR 3F"
+        onProcessingState("$label: Menangkap 3 frame...")
+
+        runCatching {
+            val evOffsets = if (mode == MfnrHdrMode.HDR) listOf(-2, 0, 2) else listOf(0, 0, 0)
+            val requests = evOffsets.map { offset ->
+                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(surface)
+                    set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                    set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
+                    applyZoom(this, currentZoom)
+                    applyProControls(this, isCapture = true)
+                    if (mode == MfnrHdrMode.HDR) {
+                        // Untuk HDR pastikan AE compensation aktif agar bracketing bekerja
+                        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                        set(
+                            CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                            (currentEvStep + offset).coerceIn(minEvStep, maxEvStep)
+                        )
+                    }
+                }.build()
+            }
+
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    finalizeMfnrHdrIfReady(force = true)
+                }
+            }, handler)
+        }.onFailure {
+            synchronized(mfnrBufferLock) {
+                isCapturingMfnr = false
+                mfnrFrames.clear()
+            }
+            onProcessingState(null)
+            onError("Gagal $label: ${it.localizedMessage}")
+        }
+    }
+
+    private fun finalizeMfnrHdrIfReady(force: Boolean = false) {
+        val framesToFuse: List<ByteArray>
+        val modeSnapshot: MfnrHdrMode
+        synchronized(mfnrBufferLock) {
+            if (!isCapturingMfnr) return
+            if (!force && mfnrFrames.size < expectedMfnrFrames) {
+                onProcessingState("${activeMfnrMode.label}: ${mfnrFrames.size}/$expectedMfnrFrames frame...")
+                return
+            }
+            isCapturingMfnr = false
+            modeSnapshot = activeMfnrMode
+            framesToFuse = mfnrFrames.toList()
+            mfnrFrames.clear()
+        }
+
+        if (framesToFuse.isEmpty()) {
+            onProcessingState(null)
+            onError("Capture ${modeSnapshot.label} kosong")
+            return
+        }
+
+        val workflowSnapshot = currentWorkflowMode
+        val styleSnapshot = currentProConfig.pictureStyle
+        val dslrSnapshot = currentDslrConfig
+        val refBytes = if (modeSnapshot == MfnrHdrMode.HDR && framesToFuse.size >= 3) {
+            framesToFuse[1]
+        } else {
+            framesToFuse.first()
+        }
+
+        onProcessingState("${modeSnapshot.label}: Menggabungkan ${framesToFuse.size} frame...")
+        saveExecutor.execute {
+            val fused = runCatching {
+                MfnrHdrProcessor.fuseFrames(framesToFuse, modeSnapshot)
+            }.getOrDefault(refBytes)
+
+            if (workflowSnapshot == StudioWorkflowMode.STUDIO) {
+                val fusedWithExif = ExifPreserver.copyExif(context, refBytes, fused)
+                onProcessingState(null)
+                onStudioPhotoReady(fusedWithExif)
+            } else {
+                val preset = mapStyleToStudioPreset(styleSnapshot)
+                val recipe = StudioRecipe.fromPreset(preset)
+                val processed = runCatching {
+                    AuraDslrEngine.processFullRes(fused, dslrSnapshot, recipe)
+                }.getOrDefault(fused)
+                val out = ExifPreserver.copyExif(context, refBytes, processed)
+                onProcessingState(null)
+                saveJpegBytes(
+                    bytes = out,
+                    prefix = "AURA_${modeSnapshot.label}",
+                    toastLabel = "${modeSnapshot.label} ${preset.label} • ${dslrSnapshot.aspectRatio.label}"
+                )
+            }
         }
     }
 
@@ -1192,6 +1313,17 @@ class Camera2Controller(
         val rawBytes = ByteArray(buffer.remaining())
         buffer.get(rawBytes)
 
+        val mfnrActive = synchronized(mfnrBufferLock) {
+            if (isCapturingMfnr) {
+                mfnrFrames.add(rawBytes)
+                true
+            } else false
+        }
+        if (mfnrActive) {
+            finalizeMfnrHdrIfReady()
+            return
+        }
+
         val driveActive = synchronized(burstBufferLock) {
             if (isCapturingDriveBurst) {
                 driveFrames.add(rawBytes)
@@ -1214,13 +1346,11 @@ class Camera2Controller(
             return
         }
 
-        // Mode STUDIO: tahan di memori & buka editor sebelum disimpan ke Galeri
         if (currentProfile == CameraProfile.NATURAL && currentWorkflowMode == StudioWorkflowMode.STUDIO) {
             onStudioPhotoReady(rawBytes)
             return
         }
 
-        // Mode AUTO (Hunting Cepat): langsung master penuh di background pool!
         val profileSnapshot = currentProfile
         val vividSnapshot = currentVividConfig
         val beautySnapshot = currentBeautyConfig
