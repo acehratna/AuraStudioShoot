@@ -74,6 +74,8 @@ import com.aura.studioshoot.core.VideoResolution
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
 import com.aura.studioshoot.core.WhiteBalancePreset
+import com.aura.studioshoot.studio.StudioEditorScreen
+import com.aura.studioshoot.studio.StudioWorkflowMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -154,10 +156,12 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var evStep by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    // Live Histogram, Digital Spirit Level, Focus Peaking, Zebra & Burst Picker
+    // Live Histogram, Digital Spirit Level, Focus Peaking, Zebra, Burst Picker & Studio Workflow
     var histogramBins by remember { mutableStateOf(FloatArray(32)) }
     var horizonRollDeg by remember { mutableFloatStateOf(0f) }
     var pendingBurstFrames by remember { mutableStateOf<List<ByteArray>?>(null) }
+    var workflowMode by remember { mutableStateOf(StudioWorkflowMode.AUTO) }
+    var pendingStudioPhoto by remember { mutableStateOf<ByteArray?>(null) }
     var peakingPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var zebraPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
 
@@ -169,6 +173,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             onCaptureSaved = { msg -> statusMessage = msg },
             onProcessingState = { msg -> processingMessage = msg },
             onBurstReady = { frames -> pendingBurstFrames = frames },
+            onStudioPhotoReady = { bytes -> pendingStudioPhoto = bytes },
             onRecordingStateChanged = { rec ->
                 isRecording = rec
                 if (!rec) recordingSeconds = 0
@@ -267,8 +272,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, workflowMode, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
+        controller.setWorkflowMode(workflowMode)
         controller.setProConfig(proConfig)
         controller.setVividConfig(vividConfig)
         controller.setNightConfig(nightConfig)
@@ -334,7 +340,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -397,6 +403,19 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
 
                 if (activeProfile == CameraProfile.NATURAL) {
+                    TopPill(
+                        label = workflowMode.label,
+                        active = workflowMode == StudioWorkflowMode.STUDIO,
+                        activeColor = AuraGreen
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        workflowMode = if (workflowMode == StudioWorkflowMode.AUTO) {
+                            StudioWorkflowMode.STUDIO
+                        } else {
+                            StudioWorkflowMode.AUTO
+                        }
+                    }
+
                     val hasManual = !proConfig.isoAuto || !proConfig.shutterAuto || !proConfig.focusAuto ||
                         proConfig.wbPreset != WhiteBalancePreset.AUTO || proConfig.aeAfLocked ||
                         proConfig.pictureStyle != PictureStyle.STANDARD ||
@@ -612,6 +631,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         val badge = when (activeProfile) {
                             CameraProfile.NATURAL -> {
                                 val tags = buildList {
+                                    add(workflowMode.label)
                                     if (proConfig.aeAfLocked) add("AE-L")
                                     if (!proConfig.focusAuto) add("MF")
                                     if (proConfig.driveMode != DriveMode.SINGLE) add(proConfig.driveMode.label)
@@ -646,7 +666,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     )
                 }
 
-                // Processing Pill (Night Stacking / Burst)
+                // Processing Pill (Night Stacking / Burst / Studio Export)
                 processingMessage?.let { pMsg ->
                     Box(
                         modifier = Modifier
@@ -1401,6 +1421,20 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 },
                 onDiscard = {
                     pendingBurstFrames = null
+                }
+            )
+        }
+
+        pendingStudioPhoto?.let { rawBytes ->
+            StudioEditorScreen(
+                rawJpegBytes = rawBytes,
+                initialPreset = controller.mapStyleToStudioPreset(proConfig.pictureStyle),
+                onSave = { recipe ->
+                    controller.exportMasteredPhoto(rawBytes, recipe)
+                    pendingStudioPhoto = null
+                },
+                onDiscard = {
+                    pendingStudioPhoto = null
                 }
             )
         }
