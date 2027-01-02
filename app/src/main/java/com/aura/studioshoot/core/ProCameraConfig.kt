@@ -2,16 +2,38 @@ package com.aura.studioshoot.core
 
 enum class WhiteBalancePreset(val label: String, val kelvin: Int) {
     AUTO("AWB", 0),
-    DAYLIGHT("5500K", 5500),
-    CLOUDY("6500K", 6500),
-    FLUORESCENT("4200K", 4200),
-    TUNGSTEN("3200K", 3200)
+    DAYLIGHT("DAY", 5500),
+    CLOUDY("CLOUD", 6500),
+    FLUORESCENT("FLUOR", 4200),
+    TUNGSTEN("TUNG", 3200),
+    SHADE("SHADE", 7500)
 }
 
 enum class IspQualityMode(val label: String) {
     HQ("HQ"),
     FAST("FAST"),
     OFF("RAW")
+}
+
+enum class MeteringMode(val label: String) {
+    MATRIX("MTRX"),
+    CENTER("CNTR"),
+    SPOT("SPOT")
+}
+
+enum class TimerMode(val label: String, val seconds: Int) {
+    OFF("OFF", 0),
+    S3("3s", 3),
+    S5("5s", 5),
+    S10("10s", 10)
+}
+
+enum class PictureStyle(val label: String) {
+    STANDARD("STD"),
+    LANDSCAPE("LAND"),
+    PORTRAIT("PORT"),
+    NEUTRAL("NEUT"),
+    MONO("MONO")
 }
 
 data class ProCameraConfig(
@@ -22,6 +44,11 @@ data class ProCameraConfig(
     val focusAuto: Boolean = true,
     val focusDistance: Float = 0f,     // 0f = infinity, max = macro
     val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
+    val meteringMode: MeteringMode = MeteringMode.MATRIX,
+    val timerMode: TimerMode = TimerMode.OFF,
+    val pictureStyle: PictureStyle = PictureStyle.STANDARD,
+    val showHistogram: Boolean = true,
+    val showLevel: Boolean = true,
     val aeAfLocked: Boolean = false,
     val ispMode: IspQualityMode = IspQualityMode.HQ
 )
