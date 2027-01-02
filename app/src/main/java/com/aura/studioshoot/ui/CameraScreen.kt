@@ -3,14 +3,17 @@ package com.aura.studioshoot.ui
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.TextureView
 import android.widget.Toast
@@ -19,9 +22,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -37,13 +42,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
@@ -76,12 +89,16 @@ import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.studio.AspectRatioMode
+import com.aura.studioshoot.studio.CameraPrefs
 import com.aura.studioshoot.studio.DslrUltraConfig
+import com.aura.studioshoot.studio.SavedDslrSettings
 import com.aura.studioshoot.studio.StudioEditorScreen
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioWorkflowMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -126,13 +143,24 @@ private fun formatShutterNs(ns: Long): String {
 fun CameraScreen(onOpenProbe: () -> Unit) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    var deviceRotationDeg by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    val initialPrefs = remember(context) { CameraPrefs.load(context) }
 
+    var deviceRotationDeg by remember { mutableIntStateOf(0) }
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
     var hwCaps by remember { mutableStateOf(ProHardwareCaps()) }
-    var proConfig by remember { mutableStateOf(ProCameraConfig()) }
-    var dslrConfig by remember { mutableStateOf(DslrUltraConfig()) }
+    var proConfig by remember {
+        mutableStateOf(
+            ProCameraConfig(
+                pictureStyle = initialPrefs.pictureStyle,
+                showHistogram = initialPrefs.showHistogram,
+                showLevel = initialPrefs.showLevel,
+                showPeaking = initialPrefs.showPeaking,
+                showZebra = initialPrefs.showZebra
+            )
+        )
+    }
+    var dslrConfig by remember { mutableStateOf(initialPrefs.dslrConfig) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
@@ -144,6 +172,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var countdownSec by remember { mutableIntStateOf(0) }
 
     var showProPanel by remember { mutableStateOf(false) }
+    var showDslrTune by remember { mutableStateOf(false) }
     var showVividPanel by remember { mutableStateOf(false) }
     var showNightPanel by remember { mutableStateOf(false) }
     var showBeautyPanel by remember { mutableStateOf(false) }
@@ -152,7 +181,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
 
     var outputFormat by remember { mutableStateOf(OutputFormat.JPEG) }
     var flashMode by remember { mutableStateOf(FlashMode.OFF) }
-    var gridMode by remember { mutableStateOf(GridMode.RULE_OF_THIRDS) }
+    var gridMode by remember { mutableStateOf(initialPrefs.gridMode) }
     var showEvSlider by remember { mutableStateOf(false) }
     var showZoomSlider by remember { mutableStateOf(false) }
     var shutterFlash by remember { mutableStateOf(false) }
@@ -163,11 +192,16 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var evStep by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
+    // Thumbnail foto terakhir & Volume Shutter focus requester
+    var lastPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var lastPhotoThumb by remember { mutableStateOf<ImageBitmap?>(null) }
+    val rootFocusRequester = remember { FocusRequester() }
+
     // Live Histogram, Digital Spirit Level, Focus Peaking, Zebra, Burst Picker & Studio Workflow
     var histogramBins by remember { mutableStateOf(FloatArray(32)) }
     var horizonRollDeg by remember { mutableFloatStateOf(0f) }
     var pendingBurstFrames by remember { mutableStateOf<List<ByteArray>?>(null) }
-    var workflowMode by remember { mutableStateOf(StudioWorkflowMode.AUTO) }
+    var workflowMode by remember { mutableStateOf(initialPrefs.workflowMode) }
     var pendingStudioPhoto by remember { mutableStateOf<ByteArray?>(null) }
     var peakingPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var zebraPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
@@ -185,8 +219,77 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 isRecording = rec
                 if (!rec) recordingSeconds = 0
             },
-            onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+            onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() },
+            onLastPhotoUri = { uri -> lastPhotoUri = uri }
         )
+    }
+
+    val triggerCapture: () -> Unit = {
+        if (processingMessage == null && countdownSec == 0) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            val timerSec = if (activeProfile == CameraProfile.NATURAL) proConfig.timerMode.seconds else 0
+            if (timerSec > 0) {
+                scope.launch {
+                    for (s in timerSec downTo 1) {
+                        countdownSec = s
+                        delay(1000L)
+                    }
+                    countdownSec = 0
+                    shutterFlash = true
+                    controller.capturePhoto(deviceRotationDeg)
+                }
+            } else {
+                if (activeProfile != CameraProfile.CINEMA) shutterFlash = true
+                controller.capturePhoto(deviceRotationDeg)
+            }
+        }
+    }
+
+    // Minta fokus agar tombol Volume Up / Down langsung bisa memotret
+    LaunchedEffect(Unit) {
+        runCatching { rootFocusRequester.requestFocus() }
+    }
+
+    // Simpan otomatis setting DSLR ke SharedPreferences
+    LaunchedEffect(
+        dslrConfig,
+        workflowMode,
+        proConfig.pictureStyle,
+        proConfig.showHistogram,
+        proConfig.showLevel,
+        proConfig.showPeaking,
+        proConfig.showZebra,
+        gridMode
+    ) {
+        CameraPrefs.save(
+            context,
+            SavedDslrSettings(
+                dslrConfig = dslrConfig,
+                workflowMode = workflowMode,
+                pictureStyle = proConfig.pictureStyle,
+                gridMode = gridMode,
+                showHistogram = proConfig.showHistogram,
+                showLevel = proConfig.showLevel,
+                showPeaking = proConfig.showPeaking,
+                showZebra = proConfig.showZebra
+            )
+        )
+    }
+
+    // Muat thumbnail mini foto terakhir di background thread (anti-OOM)
+    LaunchedEffect(lastPhotoUri) {
+        val uri = lastPhotoUri ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 12 }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap()
+                }
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            lastPhotoThumb = decoded
+        }
     }
 
     // Accelerometer untuk Digital Horizon Level
@@ -359,7 +462,24 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         else -> AuraCyan
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .focusRequester(rootFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { event ->
+                val code = event.nativeKeyEvent.keyCode
+                if ((code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+                    event.type == KeyEventType.KeyDown &&
+                    event.nativeKeyEvent.repeatCount == 0
+                ) {
+                    triggerCapture()
+                    true
+                } else {
+                    false
+                }
+            }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -618,7 +738,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     FocusReticle(pt, if (proConfig.aeAfLocked) AuraAmber else accentColor)
                 }
 
-                androidx.compose.animation.AnimatedVisibility(
+                AnimatedVisibility(
                     visible = shutterFlash && activeProfile != CameraProfile.CINEMA,
                     enter = fadeIn(),
                     exit = fadeOut()
@@ -838,11 +958,12 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 modifier = Modifier.clickable {
                                     proConfig = ProCameraConfig()
                                     dslrConfig = DslrUltraConfig()
+                                    showDslrTune = false
                                 }
                             )
                         }
 
-                        // Baris Bingkai (Aspect Ratio Lengkap) + Toggle DSLR ULTRA
+                        // Baris Bingkai (Aspect Ratio Lengkap) + Toggle DSLR ULTRA + TUNE
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -859,6 +980,39 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             StudioChip("ULTRA", dslrConfig.enabled, AuraCyan) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 dslrConfig = dslrConfig.copy(enabled = !dslrConfig.enabled)
+                            }
+                            StudioChip("TUNE", showDslrTune, AuraAmber) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showDslrTune = !showDslrTune
+                            }
+                        }
+
+                        // 5 Slider Tuning Manual DslrUltraConfig
+                        AnimatedVisibility(visible = showDslrTune && dslrConfig.enabled) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x55000000))
+                                    .border(0.5.dp, AuraCyan.copy(alpha = 0.3f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                StudioMiniSlider("DENOISE", dslrConfig.chromaDenoise, AuraCyan) {
+                                    dslrConfig = dslrConfig.copy(chromaDenoise = it)
+                                }
+                                StudioMiniSlider("DR BOOST", dslrConfig.localToneBoost, AuraAmber) {
+                                    dslrConfig = dslrConfig.copy(localToneBoost = it)
+                                }
+                                StudioMiniSlider("MICRO-C", dslrConfig.microContrast, AuraGreen) {
+                                    dslrConfig = dslrConfig.copy(microContrast = it)
+                                }
+                                StudioMiniSlider("SHARPEN", dslrConfig.antiHaloSharpen, Color.White) {
+                                    dslrConfig = dslrConfig.copy(antiHaloSharpen = it)
+                                }
+                                StudioMiniSlider("FRINGE", dslrConfig.fringeSuppression, AuraVivid) {
+                                    dslrConfig = dslrConfig.copy(fringeSuppression = it)
+                                }
                             }
                         }
 
@@ -1417,15 +1571,27 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             .size(50.dp)
                             .clip(CircleShape)
                             .background(GlassBg)
-                            .border(1.dp, GlassBorder, CircleShape)
+                            .border(
+                                1.dp,
+                                if (lastPhotoThumb != null && activeProfile != CameraProfile.CINEMA) accentColor else GlassBorder,
+                                CircleShape
+                            )
                             .clickable(enabled = !isRecording && countdownSec == 0) {
                                 runCatching {
+                                    val targetUri = if (activeProfile != CameraProfile.CINEMA && lastPhotoUri != null) {
+                                        lastPhotoUri
+                                    } else null
                                     val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        type = if (activeProfile == CameraProfile.CINEMA) "video/*" else "image/*"
-                                        data = if (activeProfile == CameraProfile.CINEMA) {
-                                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                                        if (targetUri != null) {
+                                            setDataAndType(targetUri, "image/*")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         } else {
-                                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                                            type = if (activeProfile == CameraProfile.CINEMA) "video/*" else "image/*"
+                                            data = if (activeProfile == CameraProfile.CINEMA) {
+                                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                                            } else {
+                                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                                            }
                                         }
                                     }
                                     context.startActivity(intent)
@@ -1433,7 +1599,22 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(if (activeProfile == CameraProfile.CINEMA) "VID" else "IMG", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        val thumb = lastPhotoThumb
+                        if (thumb != null && activeProfile != CameraProfile.CINEMA) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = "Foto Terakhir",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = if (activeProfile == CameraProfile.CINEMA) "VID" else "IMG",
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
 
                     val shutterScale by animateFloatAsState(
@@ -1455,22 +1636,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             .clip(CircleShape)
                             .border(3.5.dp, Color.White, CircleShape)
                             .clickable(enabled = processingMessage == null && countdownSec == 0) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val timerSec = if (activeProfile == CameraProfile.NATURAL) proConfig.timerMode.seconds else 0
-                                if (timerSec > 0) {
-                                    scope.launch {
-                                        for (s in timerSec downTo 1) {
-                                            countdownSec = s
-                                            delay(1000L)
-                                        }
-                                        countdownSec = 0
-                                        shutterFlash = true
-                                        controller.capturePhoto(deviceRotationDeg)
-                                    }
-                                } else {
-                                    if (activeProfile != CameraProfile.CINEMA) shutterFlash = true
-                                    controller.capturePhoto(deviceRotationDeg)
-                                }
+                                triggerCapture()
                             },
                         contentAlignment = Alignment.Center
                     ) {
