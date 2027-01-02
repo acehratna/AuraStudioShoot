@@ -118,6 +118,25 @@ private val AuraCinema = Color(0xFFFF3B5C)
 private val TextPrimary = Color(0xFFF3F6FA)
 private val TextMuted = Color(0xFF9EA7B3)
 
+private val MASTER_DEFAULT_DSLR = DslrUltraConfig(
+    enabled = true,
+    aspectRatio = AspectRatioMode.RATIO_3_4,
+    chromaDenoise = 0.55f,
+    localToneBoost = 0.50f,
+    microContrast = 0.45f,
+    antiHaloSharpen = 0.42f,
+    fringeSuppression = 0.48f
+)
+
+private val MASTER_DEFAULT_PRO = ProCameraConfig(
+    ispMode = IspQualityMode.HQ,
+    pictureStyle = PictureStyle.STANDARD,
+    showLevel = true,
+    showHistogram = false,
+    showPeaking = false,
+    showZebra = false
+)
+
 private val SHUTTER_STOPS_NS = listOf(
     250_000L,       // 1/4000
     500_000L,       // 1/2000
@@ -154,7 +173,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var hwCaps by remember { mutableStateOf(ProHardwareCaps()) }
     var proConfig by remember {
         mutableStateOf(
-            ProCameraConfig(
+            MASTER_DEFAULT_PRO.copy(
                 pictureStyle = initialPrefs.pictureStyle,
                 showHistogram = initialPrefs.showHistogram,
                 showLevel = initialPrefs.showLevel,
@@ -165,6 +184,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     }
     var dslrConfig by remember { mutableStateOf(initialPrefs.dslrConfig) }
     var mfnrHdrMode by remember { mutableStateOf(initialPrefs.mfnrHdrMode) }
+    var shutterSoundEnabled by remember { mutableStateOf(true) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
@@ -402,10 +422,11 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, workflowMode, mfnrHdrMode, dslrConfig, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, workflowMode, mfnrHdrMode, shutterSoundEnabled, dslrConfig, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setWorkflowMode(workflowMode)
         controller.setMfnrHdrMode(mfnrHdrMode)
+        controller.setShutterSoundEnabled(shutterSoundEnabled)
         controller.setDslrUltraConfig(dslrConfig)
         controller.setProConfig(proConfig)
         controller.setVividConfig(vividConfig)
@@ -809,6 +830,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     if (mfnrHdrMode != MfnrHdrMode.OFF) add(mfnrHdrMode.label)
                                     if (dslrConfig.enabled) add("ULTRA")
                                     add(dslrConfig.aspectRatio.label)
+                                    if (!shutterSoundEnabled) add("MUTE")
                                     if (proConfig.aeAfLocked) add("AE-L")
                                     if (!proConfig.focusAuto) add("MF")
                                     if (proConfig.driveMode != DriveMode.SINGLE) add(proConfig.driveMode.label)
@@ -935,14 +957,16 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        // Baris 1: ISP + LOCK + HIST + LVL + RESET
+                        // Baris 1: ISP + LOCK + HIST + LVL + SND/MUTE + RESET DEFAULT
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 IspQualityMode.entries.forEach { mode ->
@@ -961,18 +985,39 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 StudioChip("LVL", proConfig.showLevel, AuraGreen) {
                                     proConfig = proConfig.copy(showLevel = !proConfig.showLevel)
                                 }
+                                StudioChip(
+                                    label = if (shutterSoundEnabled) "SND" else "MUTE",
+                                    selected = shutterSoundEnabled,
+                                    color = AuraAmber
+                                ) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    shutterSoundEnabled = !shutterSoundEnabled
+                                }
                             }
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = "RESET",
-                                color = TextMuted,
+                                color = AuraAmber,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 modifier = Modifier.clickable {
-                                    proConfig = ProCameraConfig()
-                                    dslrConfig = DslrUltraConfig()
-                                    mfnrHdrMode = MfnrHdrMode.OFF
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    proConfig = MASTER_DEFAULT_PRO
+                                    dslrConfig = MASTER_DEFAULT_DSLR
+                                    mfnrHdrMode = MfnrHdrMode.MFNR
+                                    workflowMode = StudioWorkflowMode.AUTO
+                                    gridMode = GridMode.RULE_OF_THIRDS
+                                    outputFormat = OutputFormat.JPEG
+                                    flashMode = FlashMode.OFF
+                                    evStep = 0
+                                    currentZoom = 1f
+                                    shutterSoundEnabled = true
                                     showDslrTune = false
+                                    controller.setOutputFormat(OutputFormat.JPEG)
+                                    controller.setFlashMode(FlashMode.OFF)
+                                    controller.setEvStep(0)
+                                    controller.setZoom(1f)
+                                    statusMessage = "Setelan dikembalikan ke Master Default"
                                 }
                             )
                         }
