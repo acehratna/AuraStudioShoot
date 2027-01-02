@@ -33,6 +33,7 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import com.aura.studioshoot.audio.ShutterSoundEngine
 import com.aura.studioshoot.beauty.BeautyImageProcessor
 import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.BeautyModeConfig
@@ -81,6 +82,7 @@ class Camera2Controller(
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val saveExecutor = Executors.newFixedThreadPool(2)
+    private val shutterSound = ShutterSoundEngine()
 
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
@@ -180,6 +182,7 @@ class Camera2Controller(
     fun stop() {
         pause()
         textureView = null
+        shutterSound.release()
     }
 
     fun switchCamera() {
@@ -236,6 +239,10 @@ class Camera2Controller(
 
     fun setMfnrHdrMode(mode: MfnrHdrMode) {
         currentMfnrHdrMode = mode
+    }
+
+    fun setShutterSoundEnabled(enabled: Boolean) {
+        shutterSound.enabled = enabled
     }
 
     fun setDslrUltraConfig(config: DslrUltraConfig) {
@@ -348,12 +355,32 @@ class Camera2Controller(
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                builder.set(
+                    CaptureRequest.DISTORTION_CORRECTION_MODE,
+                    CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                )
+            }
         } else if (isCapture) {
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
             builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            builder.set(
+                CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                builder.set(
+                    CaptureRequest.DISTORTION_CORRECTION_MODE,
+                    CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+                )
+            }
         }
 
         builder.set(CaptureRequest.CONTROL_AE_LOCK, useManual && pro.aeAfLocked)
@@ -762,6 +789,15 @@ class Camera2Controller(
             applyProControls(builder, isCapture = true)
 
             session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    shutterSound.playSingle()
+                }
+
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
@@ -809,7 +845,7 @@ class Camera2Controller(
                     addTarget(surface)
                     set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-                    set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 100.toByte())
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
                     applyZoom(this, currentZoom)
                     applyProControls(this, isCapture = true)
@@ -823,7 +859,17 @@ class Camera2Controller(
                 }.build()
             }
 
+            var startedCount = 0
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    shutterSound.playBurstTick(startedCount++)
+                }
+
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
@@ -921,7 +967,7 @@ class Camera2Controller(
                     device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(surface)
                         set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                        set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                        set(CaptureRequest.JPEG_QUALITY, 98.toByte())
                         set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
                         applyZoom(this, currentZoom)
                         applyProControls(this, isCapture = true)
@@ -936,7 +982,7 @@ class Camera2Controller(
                     device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(surface)
                         set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                        set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+                        set(CaptureRequest.JPEG_QUALITY, 98.toByte())
                         set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
                         set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
                         set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
@@ -946,7 +992,17 @@ class Camera2Controller(
                 }
             }
 
+            var startedCount = 0
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    shutterSound.playBurstTick(startedCount++)
+                }
+
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
@@ -1012,7 +1068,7 @@ class Camera2Controller(
                     )
                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
-                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
                     set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
@@ -1020,7 +1076,17 @@ class Camera2Controller(
                 }.build()
             }
 
+            var startedCount = 0
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    shutterSound.playBurstTick(startedCount++)
+                }
+
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
