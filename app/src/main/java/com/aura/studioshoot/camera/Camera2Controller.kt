@@ -55,6 +55,7 @@ import com.aura.studioshoot.studio.AuraDslrEngine
 import com.aura.studioshoot.studio.AuraPhotoEngine
 import com.aura.studioshoot.studio.AuraVideoEngine
 import com.aura.studioshoot.studio.DslrUltraConfig
+import com.aura.studioshoot.studio.ExifPreserver
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioRecipe
 import com.aura.studioshoot.studio.StudioWorkflowMode
@@ -268,9 +269,10 @@ class Camera2Controller(
         val dslrSnapshot = currentDslrConfig
         onProcessingState("STUDIO DSLR: Mastering resolusi penuh...")
         saveExecutor.execute {
-            val out = runCatching {
+            val processed = runCatching {
                 AuraDslrEngine.processFullRes(rawBytes, dslrSnapshot, recipe)
             }.getOrDefault(rawBytes)
+            val out = ExifPreserver.copyExif(context, rawBytes, processed)
             onProcessingState(null)
             saveJpegBytes(
                 bytes = out,
@@ -287,9 +289,10 @@ class Camera2Controller(
         val dslrSnapshot = currentDslrConfig
         saveExecutor.execute {
             selected.forEachIndexed { idx, bytes ->
-                val out = runCatching {
+                val processed = runCatching {
                     AuraDslrEngine.processFullRes(bytes, dslrSnapshot, recipe)
                 }.getOrDefault(bytes)
+                val out = ExifPreserver.copyExif(context, bytes, processed)
                 saveJpegBytes(out, "AURA_BURST_${idx + 1}", "Tersimpan ${idx + 1}/${selected.size}")
             }
             onCaptureSaved("${selected.size} foto burst (${preset.label} • ${dslrSnapshot.aspectRatio.label}) tersimpan!")
@@ -1239,9 +1242,10 @@ class Camera2Controller(
                 else -> {
                     val preset = mapStyleToStudioPreset(styleSnapshot)
                     val recipe = StudioRecipe.fromPreset(preset)
-                    val out = runCatching {
+                    val processed = runCatching {
                         AuraDslrEngine.processFullRes(rawBytes, dslrSnapshot, recipe)
                     }.getOrDefault(rawBytes)
+                    val out = ExifPreserver.copyExif(context, rawBytes, processed)
                     Triple(out, "AURA_DSLR", "DSLR ${preset.label} • ${dslrSnapshot.aspectRatio.label}")
                 }
             }
