@@ -58,11 +58,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.aura.studioshoot.beauty.BeautyImageProcessor
 import com.aura.studioshoot.camera.Camera2Controller
 import com.aura.studioshoot.color.PictureStyleProcessor
@@ -443,6 +446,26 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         if (statusMessage != null) {
             delay(2200L)
             statusMessage = null
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    controller.resume()
+                    runCatching { rootFocusRequester.requestFocus() }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    controller.pause()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
