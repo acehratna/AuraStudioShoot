@@ -18,7 +18,6 @@ import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
-import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
@@ -35,14 +34,17 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import com.aura.studioshoot.beauty.BeautyImageProcessor
+import com.aura.studioshoot.color.PictureStyleProcessor
 import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.BeautyModeConfig
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.IspQualityMode
+import com.aura.studioshoot.core.MeteringMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.PictureStyle
 import com.aura.studioshoot.core.ProCameraConfig
 import com.aura.studioshoot.core.ProHardwareCaps
 import com.aura.studioshoot.core.VideoModeConfig
@@ -263,22 +265,45 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
-        // 5. Manual White Balance (Kelvin Presets)
-        if (useManual && pro.wbPreset != WhiteBalancePreset.AUTO) {
-            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gainsForPreset(pro.wbPreset))
+        // 5. White Balance DSLR (pakai mode HAL agar matriks warna ISP tetap akurat)
+        if (useManual) {
+            val awbMode = when (pro.wbPreset) {
+                WhiteBalancePreset.AUTO -> CameraMetadata.CONTROL_AWB_MODE_AUTO
+                WhiteBalancePreset.DAYLIGHT -> CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT
+                WhiteBalancePreset.CLOUDY -> CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+                WhiteBalancePreset.FLUORESCENT -> CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT
+                WhiteBalancePreset.TUNGSTEN -> CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT
+                WhiteBalancePreset.SHADE -> CameraMetadata.CONTROL_AWB_MODE_SHADE
+            }
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, awbMode)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_HIGH_QUALITY)
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
         }
-    }
 
-    private fun gainsForPreset(preset: WhiteBalancePreset): RggbChannelVector = when (preset) {
-        WhiteBalancePreset.DAYLIGHT -> RggbChannelVector(1.90f, 1.00f, 1.00f, 1.65f)
-        WhiteBalancePreset.CLOUDY -> RggbChannelVector(2.15f, 1.00f, 1.00f, 1.45f)
-        WhiteBalancePreset.FLUORESCENT -> RggbChannelVector(1.65f, 1.00f, 1.00f, 2.05f)
-        WhiteBalancePreset.TUNGSTEN -> RggbChannelVector(1.30f, 1.00f, 1.00f, 2.55f)
-        WhiteBalancePreset.AUTO -> RggbChannelVector(1.0f, 1.0f, 1.0f, 1.0f)
+        // 6. Metering Mode DSLR (Matrix / Center / Spot)
+        if (useManual && !pro.aeAfLocked) {
+            sensorActiveArray?.let { arr ->
+                val cx = arr.width() / 2
+                val cy = arr.height() / 2
+                val region = when (pro.meteringMode) {
+                    MeteringMode.MATRIX -> null
+                    MeteringMode.CENTER -> {
+                        val hw = (arr.width() * 0.25f).toInt()
+                        val hh = (arr.height() * 0.25f).toInt()
+                        arrayOf(MeteringRectangle(Rect(cx - hw, cy - hh, cx + hw, cy + hh), 1000))
+                    }
+                    MeteringMode.SPOT -> {
+                        val hw = (arr.width() * 0.06f).toInt()
+                        val hh = (arr.height() * 0.06f).toInt()
+                        arrayOf(MeteringRectangle(Rect(cx - hw, cy - hh, cx + hw, cy + hh), 1000))
+                    }
+                }
+                if (region != null) {
+                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, region)
+                }
+            }
+        }
     }
 
     fun toggleVideoRecording(deviceRotationDeg: Int = 0) {
@@ -955,7 +980,15 @@ class Camera2Controller(
                 }.getOrDefault(rawBytes)
                 Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
             }
-            else -> Triple(rawBytes, "AURA_PRO", "PRO tersimpan")
+            else -> {
+                val style = currentProConfig.pictureStyle
+                val out = if (style != PictureStyle.STANDARD) {
+                    runCatching {
+                        PictureStyleProcessor.processJpegBytes(rawBytes, style)
+                    }.getOrDefault(rawBytes)
+                } else rawBytes
+                Triple(out, "AURA_PRO", "PRO ${style.label} tersimpan")
+            }
         }
 
         saveJpegBytes(
