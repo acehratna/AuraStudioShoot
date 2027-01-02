@@ -34,7 +34,6 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import com.aura.studioshoot.beauty.BeautyImageProcessor
-import com.aura.studioshoot.color.PictureStyleProcessor
 import com.aura.studioshoot.color.VividImageProcessor
 import com.aura.studioshoot.core.BeautyModeConfig
 import com.aura.studioshoot.core.CameraProfile
@@ -45,12 +44,17 @@ import com.aura.studioshoot.core.IspQualityMode
 import com.aura.studioshoot.core.MeteringMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.PictureStyle
 import com.aura.studioshoot.core.ProCameraConfig
 import com.aura.studioshoot.core.ProHardwareCaps
 import com.aura.studioshoot.core.VideoModeConfig
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.night.NightStackProcessor
+import com.aura.studioshoot.studio.AuraPhotoEngine
+import com.aura.studioshoot.studio.StudioPreset
+import com.aura.studioshoot.studio.StudioRecipe
+import com.aura.studioshoot.studio.StudioWorkflowMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,6 +68,7 @@ class Camera2Controller(
     private val onCaptureSaved: (String) -> Unit,
     private val onProcessingState: (String?) -> Unit,
     private val onBurstReady: (List<ByteArray>) -> Unit,
+    private val onStudioPhotoReady: (ByteArray) -> Unit,
     private val onRecordingStateChanged: (Boolean) -> Unit,
     private val onError: (String) -> Unit
 ) {
@@ -92,6 +97,7 @@ class Camera2Controller(
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentFormat: OutputFormat = OutputFormat.JPEG
     @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
+    @Volatile private var currentWorkflowMode: StudioWorkflowMode = StudioWorkflowMode.AUTO
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
@@ -193,6 +199,10 @@ class Camera2Controller(
         currentFormat = format
     }
 
+    fun setWorkflowMode(mode: StudioWorkflowMode) {
+        currentWorkflowMode = mode
+    }
+
     fun setProfile(profile: CameraProfile) {
         currentProfile = profile
         val builder = previewRequestBuilder ?: return
@@ -225,16 +235,43 @@ class Camera2Controller(
         }
     }
 
+    /**
+     * Memetakan PictureStyle di UI ke Preset Aura Studio Engine.
+     */
+    fun mapStyleToStudioPreset(style: PictureStyle): StudioPreset = when (style) {
+        PictureStyle.STANDARD -> StudioPreset.SONY_ALPHA
+        PictureStyle.LANDSCAPE -> StudioPreset.CINEMA_TEAL
+        PictureStyle.PORTRAIT -> StudioPreset.PORTRAIT_PRO
+        PictureStyle.NEUTRAL -> StudioPreset.NATURAL
+        PictureStyle.MONO -> StudioPreset.NOIR_MONO
+    }
+
+    /**
+     * Dipanggil ketika user menekan SIMPAN di layar StudioEditorScreen.
+     */
+    fun exportMasteredPhoto(rawBytes: ByteArray, recipe: StudioRecipe) {
+        onProcessingState("STUDIO: Mastering resolusi penuh...")
+        saveExecutor.execute {
+            val out = runCatching {
+                AuraPhotoEngine.masterFullRes(rawBytes, recipe)
+            }.getOrDefault(rawBytes)
+            onProcessingState(null)
+            saveJpegBytes(out, "AURA_STUDIO", "STUDIO ${recipe.preset.label} tersimpan")
+        }
+    }
+
     fun saveSelectedBurstFrames(selected: List<ByteArray>) {
         if (selected.isEmpty()) return
-        val style = currentProConfig.pictureStyle
+        val preset = mapStyleToStudioPreset(currentProConfig.pictureStyle)
+        val recipe = StudioRecipe.fromPreset(preset)
         saveExecutor.execute {
             selected.forEachIndexed { idx, bytes ->
-                val out = runCatching { PictureStyleProcessor.processJpegBytes(bytes, style) }
-                    .getOrDefault(bytes)
+                val out = runCatching {
+                    AuraPhotoEngine.masterFullRes(bytes, recipe)
+                }.getOrDefault(bytes)
                 saveJpegBytes(out, "AURA_BURST_${idx + 1}", "Tersimpan ${idx + 1}/${selected.size}")
             }
-            onCaptureSaved("${selected.size} foto pilihan tersimpan!")
+            onCaptureSaved("${selected.size} foto burst (${preset.label}) tersimpan!")
         }
     }
 
@@ -860,7 +897,6 @@ class Camera2Controller(
                 ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: Size(1920, 1080)
 
-            // Buffer 12 slot agar Burst 10 frame super cepat tidak pernah drop!
             jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 12).apply {
                 setOnImageAvailableListener({ reader ->
                     val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -1082,7 +1118,13 @@ class Camera2Controller(
             return
         }
 
-        // Proses & Simpan secara ASYNC di thread pool agar shutter tidak pernah lag!
+        // Mode STUDIO: tahan di memori & buka editor sebelum disimpan ke Galeri
+        if (currentProfile == CameraProfile.NATURAL && currentWorkflowMode == StudioWorkflowMode.STUDIO) {
+            onStudioPhotoReady(rawBytes)
+            return
+        }
+
+        // Mode AUTO (Hunting Cepat): langsung master penuh di background pool!
         val profileSnapshot = currentProfile
         val vividSnapshot = currentVividConfig
         val beautySnapshot = currentBeautyConfig
@@ -1101,10 +1143,12 @@ class Camera2Controller(
                     Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
                 }
                 else -> {
+                    val preset = mapStyleToStudioPreset(styleSnapshot)
+                    val recipe = StudioRecipe.fromPreset(preset)
                     val out = runCatching {
-                        PictureStyleProcessor.processJpegBytes(rawBytes, styleSnapshot)
+                        AuraPhotoEngine.masterFullRes(rawBytes, recipe)
                     }.getOrDefault(rawBytes)
-                    Triple(out, "AURA_PRO", "PRO ${styleSnapshot.label} tersimpan")
+                    Triple(out, "AURA_AUTO", "AUTO ${preset.label} tersimpan")
                 }
             }
             saveJpegBytes(finalBytes, prefix, toastLabel)
