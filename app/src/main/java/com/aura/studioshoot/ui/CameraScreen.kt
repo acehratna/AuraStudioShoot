@@ -74,6 +74,8 @@ import com.aura.studioshoot.core.VideoResolution
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
 import com.aura.studioshoot.core.WhiteBalancePreset
+import com.aura.studioshoot.studio.AspectRatioMode
+import com.aura.studioshoot.studio.DslrUltraConfig
 import com.aura.studioshoot.studio.StudioEditorScreen
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioWorkflowMode
@@ -128,6 +130,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
     var hwCaps by remember { mutableStateOf(ProHardwareCaps()) }
     var proConfig by remember { mutableStateOf(ProCameraConfig()) }
+    var dslrConfig by remember { mutableStateOf(DslrUltraConfig()) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
@@ -274,9 +277,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, workflowMode, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, workflowMode, dslrConfig, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setWorkflowMode(workflowMode)
+        controller.setDslrUltraConfig(dslrConfig)
         controller.setProConfig(proConfig)
         controller.setVividConfig(vividConfig)
         controller.setNightConfig(nightConfig)
@@ -422,7 +426,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     val hasManual = !proConfig.isoAuto || !proConfig.shutterAuto || !proConfig.focusAuto ||
                         proConfig.wbPreset != WhiteBalancePreset.AUTO || proConfig.aeAfLocked ||
                         proConfig.pictureStyle != PictureStyle.STANDARD ||
-                        proConfig.driveMode != DriveMode.SINGLE
+                        proConfig.driveMode != DriveMode.SINGLE ||
+                        dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4
                     TopPill(
                         label = if (proConfig.aeAfLocked) "LOCK" else "DSLR",
                         active = showProPanel || hasManual,
@@ -497,7 +502,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 )
             }
 
-            // 2. VIEWFINDER (4:3)
+            // 2. VIEWFINDER (4:3 + Exact Aspect Ratio Mask)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -531,6 +536,14 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         }
                     }
                 )
+
+                // Exact Aspect Ratio Frame Mask (tanpa merusak buffer TextureView)
+                if (activeProfile == CameraProfile.NATURAL &&
+                    dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4 &&
+                    dslrConfig.aspectRatio != AspectRatioMode.FULL
+                ) {
+                    AspectRatioMaskOverlay(dslrConfig.aspectRatio)
+                }
 
                 if (gridMode != GridMode.NONE) {
                     GridOverlay(gridMode)
@@ -635,6 +648,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             CameraProfile.NATURAL -> {
                                 val tags = buildList {
                                     add(workflowMode.label)
+                                    if (dslrConfig.enabled) add("ULTRA")
+                                    add(dslrConfig.aspectRatio.label)
                                     if (proConfig.aeAfLocked) add("AE-L")
                                     if (!proConfig.focusAuto) add("MF")
                                     if (proConfig.driveMode != DriveMode.SINGLE) add(proConfig.driveMode.label)
@@ -797,8 +812,31 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 color = TextMuted,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable { proConfig = ProCameraConfig() }
+                                modifier = Modifier.clickable {
+                                    proConfig = ProCameraConfig()
+                                    dslrConfig = DslrUltraConfig()
+                                }
                             )
+                        }
+
+                        // Baris Bingkai (Aspect Ratio Lengkap) + Toggle DSLR ULTRA
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("FRM", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            AspectRatioMode.entries.forEach { mode ->
+                                StudioChip(mode.label, dslrConfig.aspectRatio == mode, AuraGreen) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    dslrConfig = dslrConfig.copy(aspectRatio = mode)
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            StudioChip("ULTRA", dslrConfig.enabled, AuraCyan) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dslrConfig = dslrConfig.copy(enabled = !dslrConfig.enabled)
+                            }
                         }
 
                         // ISO Row
@@ -1465,6 +1503,35 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     pendingStudioPhoto = null
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun AspectRatioMaskOverlay(mode: AspectRatioMode) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val targetRatio = mode.portraitAspectRatio
+        val viewRatio = size.width / size.height
+        val maskColor = Color(0xBB000000)
+        val lineColor = AuraCyan.copy(alpha = 0.45f)
+        val stroke = 1.dp.toPx()
+
+        if (targetRatio > viewRatio) {
+            // Letterbox atas & bawah (1:1, 4:5, 16:9, 2.39:1)
+            val activeH = size.width / targetRatio
+            val barH = ((size.height - activeH) / 2f).coerceAtLeast(0f)
+            drawRect(maskColor, Offset.Zero, Size(size.width, barH))
+            drawRect(maskColor, Offset(0f, size.height - barH), Size(size.width, barH))
+            drawLine(lineColor, Offset(0f, barH), Offset(size.width, barH), stroke)
+            drawLine(lineColor, Offset(0f, size.height - barH), Offset(size.width, size.height - barH), stroke)
+        } else {
+            // Pillarbox kiri & kanan (9:16)
+            val activeW = size.height * targetRatio
+            val barW = ((size.width - activeW) / 2f).coerceAtLeast(0f)
+            drawRect(maskColor, Offset.Zero, Size(barW, size.height))
+            drawRect(maskColor, Offset(size.width - barW, 0f), Size(barW, size.height))
+            drawLine(lineColor, Offset(barW, 0f), Offset(barW, size.height), stroke)
+            drawLine(lineColor, Offset(size.width - barW, 0f), Offset(size.width - barW, size.height), stroke)
         }
     }
 }
