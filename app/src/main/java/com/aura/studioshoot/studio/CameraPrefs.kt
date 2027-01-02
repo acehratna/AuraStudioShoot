@@ -9,6 +9,7 @@ import com.aura.studioshoot.core.PictureStyle
 data class SavedDslrSettings(
     val dslrConfig: DslrUltraConfig = DslrUltraConfig(),
     val workflowMode: StudioWorkflowMode = StudioWorkflowMode.AUTO,
+    val mfnrHdrMode: MfnrHdrMode = MfnrHdrMode.OFF,
     val pictureStyle: PictureStyle = PictureStyle.STANDARD,
     val gridMode: GridMode = GridMode.RULE_OF_THIRDS,
     val showHistogram: Boolean = false,
@@ -29,6 +30,7 @@ object CameraPrefs {
     private const val KEY_FRINGE_SUPP = "fringe_supp"
     private const val KEY_ASPECT_RATIO = "aspect_ratio"
     private const val KEY_WORKFLOW_MODE = "workflow_mode"
+    private const val KEY_MFNR_HDR_MODE = "mfnr_hdr_mode"
     private const val KEY_PICTURE_STYLE = "picture_style"
     private const val KEY_GRID_MODE = "grid_mode"
     private const val KEY_SHOW_HIST = "show_hist"
@@ -45,6 +47,9 @@ object CameraPrefs {
 
         val wfName = sp.getString(KEY_WORKFLOW_MODE, StudioWorkflowMode.AUTO.name)
         val wf = StudioWorkflowMode.entries.firstOrNull { it.name == wfName } ?: StudioWorkflowMode.AUTO
+
+        val mfnrName = sp.getString(KEY_MFNR_HDR_MODE, MfnrHdrMode.OFF.name)
+        val mfnr = MfnrHdrMode.entries.firstOrNull { it.name == mfnrName } ?: MfnrHdrMode.OFF
 
         val styName = sp.getString(KEY_PICTURE_STYLE, PictureStyle.STANDARD.name)
         val sty = PictureStyle.entries.firstOrNull { it.name == styName } ?: PictureStyle.STANDARD
@@ -63,6 +68,7 @@ object CameraPrefs {
                 aspectRatio = ratio
             ),
             workflowMode = wf,
+            mfnrHdrMode = mfnr,
             pictureStyle = sty,
             gridMode = grid,
             showHistogram = sp.getBoolean(KEY_SHOW_HIST, false),
@@ -84,6 +90,7 @@ object CameraPrefs {
             .putFloat(KEY_FRINGE_SUPP, d.fringeSuppression)
             .putString(KEY_ASPECT_RATIO, d.aspectRatio.name)
             .putString(KEY_WORKFLOW_MODE, settings.workflowMode.name)
+            .putString(KEY_MFNR_HDR_MODE, settings.mfnrHdrMode.name)
             .putString(KEY_PICTURE_STYLE, settings.pictureStyle.name)
             .putString(KEY_GRID_MODE, settings.gridMode.name)
             .putBoolean(KEY_SHOW_HIST, settings.showHistogram)
