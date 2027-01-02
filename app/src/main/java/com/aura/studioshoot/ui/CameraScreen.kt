@@ -987,8 +987,8 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             }
                         }
 
-                        // 5 Slider Tuning Manual DslrUltraConfig
-                        AnimatedVisibility(visible = showDslrTune && dslrConfig.enabled) {
+                                                // 5 Slider Tuning Manual DslrUltraConfig
+                        androidx.compose.animation.AnimatedVisibility(visible = showDslrTune && dslrConfig.enabled) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1015,6 +1015,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 }
                             }
                         }
+
 
                         // ISO Row
                         Row(
