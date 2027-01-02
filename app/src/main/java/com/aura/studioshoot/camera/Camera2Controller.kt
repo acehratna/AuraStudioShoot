@@ -51,8 +51,10 @@ import com.aura.studioshoot.core.VideoModeConfig
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.night.NightStackProcessor
+import com.aura.studioshoot.studio.AuraDslrEngine
 import com.aura.studioshoot.studio.AuraPhotoEngine
 import com.aura.studioshoot.studio.AuraVideoEngine
+import com.aura.studioshoot.studio.DslrUltraConfig
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioRecipe
 import com.aura.studioshoot.studio.StudioWorkflowMode
@@ -100,6 +102,7 @@ class Camera2Controller(
     private var currentFormat: OutputFormat = OutputFormat.JPEG
     @Volatile private var currentProfile: CameraProfile = CameraProfile.NATURAL
     @Volatile private var currentWorkflowMode: StudioWorkflowMode = StudioWorkflowMode.AUTO
+    @Volatile private var currentDslrConfig: DslrUltraConfig = DslrUltraConfig()
     @Volatile private var currentVividConfig: VividColorConfig = VividColorConfig()
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
@@ -207,6 +210,10 @@ class Camera2Controller(
         currentWorkflowMode = mode
     }
 
+    fun setDslrUltraConfig(config: DslrUltraConfig) {
+        currentDslrConfig = config
+    }
+
     fun setProfile(profile: CameraProfile) {
         currentProfile = profile
         val builder = previewRequestBuilder ?: return
@@ -258,13 +265,18 @@ class Camera2Controller(
      * Dipanggil ketika user menekan SIMPAN di layar StudioEditorScreen.
      */
     fun exportMasteredPhoto(rawBytes: ByteArray, recipe: StudioRecipe) {
-        onProcessingState("STUDIO: Mastering resolusi penuh...")
+        val dslrSnapshot = currentDslrConfig
+        onProcessingState("STUDIO DSLR: Mastering resolusi penuh...")
         saveExecutor.execute {
             val out = runCatching {
-                AuraPhotoEngine.masterFullRes(rawBytes, recipe)
+                AuraDslrEngine.processFullRes(rawBytes, dslrSnapshot, recipe)
             }.getOrDefault(rawBytes)
             onProcessingState(null)
-            saveJpegBytes(out, "AURA_STUDIO", "STUDIO ${recipe.preset.label} tersimpan")
+            saveJpegBytes(
+                bytes = out,
+                prefix = "AURA_STUDIO",
+                toastLabel = "STUDIO ${recipe.preset.label} • ${dslrSnapshot.aspectRatio.label}"
+            )
         }
     }
 
@@ -272,14 +284,15 @@ class Camera2Controller(
         if (selected.isEmpty()) return
         val preset = mapStyleToStudioPreset(currentProConfig.pictureStyle)
         val recipe = StudioRecipe.fromPreset(preset)
+        val dslrSnapshot = currentDslrConfig
         saveExecutor.execute {
             selected.forEachIndexed { idx, bytes ->
                 val out = runCatching {
-                    AuraPhotoEngine.masterFullRes(bytes, recipe)
+                    AuraDslrEngine.processFullRes(bytes, dslrSnapshot, recipe)
                 }.getOrDefault(bytes)
                 saveJpegBytes(out, "AURA_BURST_${idx + 1}", "Tersimpan ${idx + 1}/${selected.size}")
             }
-            onCaptureSaved("${selected.size} foto burst (${preset.label}) tersimpan!")
+            onCaptureSaved("${selected.size} foto burst (${preset.label} • ${dslrSnapshot.aspectRatio.label}) tersimpan!")
         }
     }
 
@@ -289,15 +302,25 @@ class Camera2Controller(
 
         // 1. ISP Noise Reduction, Edge Sharpening, Tonemap & Lens Shading
         if (useManual) {
-            val nrMode = when (pro.ispMode) {
-                IspQualityMode.HQ -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
-                IspQualityMode.FAST -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
-                IspQualityMode.OFF -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
+            val nrMode = if (isCapture && currentDslrConfig.enabled && pro.ispMode == IspQualityMode.HQ) {
+                // Gunakan FAST agar HAL pabrikan tidak menggosok detail secara berlebihan;
+                // pembersihan noise warna dilakukan oleh AuraDslrEngine.
+                CameraMetadata.NOISE_REDUCTION_MODE_FAST
+            } else {
+                when (pro.ispMode) {
+                    IspQualityMode.HQ -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                    IspQualityMode.FAST -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                    IspQualityMode.OFF -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
+                }
             }
-            val edgeMode = when (pro.ispMode) {
-                IspQualityMode.HQ -> CameraMetadata.EDGE_MODE_HIGH_QUALITY
-                IspQualityMode.FAST -> CameraMetadata.EDGE_MODE_FAST
-                IspQualityMode.OFF -> CameraMetadata.EDGE_MODE_OFF
+            val edgeMode = if (isCapture && currentDslrConfig.enabled && pro.ispMode == IspQualityMode.HQ) {
+                CameraMetadata.EDGE_MODE_FAST
+            } else {
+                when (pro.ispMode) {
+                    IspQualityMode.HQ -> CameraMetadata.EDGE_MODE_HIGH_QUALITY
+                    IspQualityMode.FAST -> CameraMetadata.EDGE_MODE_FAST
+                    IspQualityMode.OFF -> CameraMetadata.EDGE_MODE_OFF
+                }
             }
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
             builder.set(CaptureRequest.EDGE_MODE, edgeMode)
@@ -1199,6 +1222,7 @@ class Camera2Controller(
         val vividSnapshot = currentVividConfig
         val beautySnapshot = currentBeautyConfig
         val styleSnapshot = currentProConfig.pictureStyle
+        val dslrSnapshot = currentDslrConfig
 
         saveExecutor.execute {
             val (finalBytes, prefix, toastLabel) = when (profileSnapshot) {
@@ -1216,9 +1240,9 @@ class Camera2Controller(
                     val preset = mapStyleToStudioPreset(styleSnapshot)
                     val recipe = StudioRecipe.fromPreset(preset)
                     val out = runCatching {
-                        AuraPhotoEngine.masterFullRes(rawBytes, recipe)
+                        AuraDslrEngine.processFullRes(rawBytes, dslrSnapshot, recipe)
                     }.getOrDefault(rawBytes)
-                    Triple(out, "AURA_AUTO", "AUTO ${preset.label} tersimpan")
+                    Triple(out, "AURA_DSLR", "DSLR ${preset.label} • ${dslrSnapshot.aspectRatio.label}")
                 }
             }
             saveJpegBytes(finalBytes, prefix, toastLabel)
