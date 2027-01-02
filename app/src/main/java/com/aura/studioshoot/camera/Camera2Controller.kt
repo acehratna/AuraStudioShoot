@@ -52,9 +52,11 @@ import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.night.NightStackProcessor
 import com.aura.studioshoot.studio.AuraPhotoEngine
+import com.aura.studioshoot.studio.AuraVideoEngine
 import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioRecipe
 import com.aura.studioshoot.studio.StudioWorkflowMode
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -102,6 +104,7 @@ class Camera2Controller(
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
     @Volatile private var currentVideoConfig: VideoModeConfig = VideoModeConfig()
+    @Volatile private var currentVideoPreset: StudioPreset? = StudioPreset.CINEMA_TEAL
     @Volatile private var currentProConfig: ProCameraConfig = ProCameraConfig()
     private var currentCaps: ProHardwareCaps = ProHardwareCaps()
     private var primaryAperture: Float = 0f
@@ -121,10 +124,11 @@ class Camera2Controller(
     private var expectedDriveFrames: Int = 0
     private val driveFrames = mutableListOf<ByteArray>()
 
-    // State khusus Video Recording (MediaRecorder)
+    // State khusus Video Recording (MediaRecorder + GPU Staging)
     private var mediaRecorder: MediaRecorder? = null
     private var videoFileDescriptor: ParcelFileDescriptor? = null
     private var videoUri: Uri? = null
+    private var stagingVideoFile: File? = null
     private var videoFileName: String = ""
     @Volatile private var isRecording: Boolean = false
 
@@ -224,6 +228,10 @@ class Camera2Controller(
 
     fun setVideoConfig(config: VideoModeConfig) {
         currentVideoConfig = config
+    }
+
+    fun setVideoPreset(preset: StudioPreset?) {
+        currentVideoPreset = preset
     }
 
     fun setProConfig(config: ProCameraConfig) {
@@ -397,31 +405,9 @@ class Camera2Controller(
         ?: Size(1920, 1080)
 
         videoFileName = "AURA_VID_${timestamp()}.mp4"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, videoFileName)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(
-                    MediaStore.Video.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DCIM}/AuraStudioShoot/Video"
-                )
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        }
-
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri == null) {
-            onError("Gagal membuat file video")
-            return
-        }
-        videoUri = uri
+        val useGpuGrading = currentVideoPreset != null
 
         runCatching {
-            val pfd = resolver.openFileDescriptor(uri, "w")
-                ?: throw IllegalStateException("FileDescriptor null")
-            videoFileDescriptor = pfd
-
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
             } else {
@@ -429,20 +415,63 @@ class Camera2Controller(
                 MediaRecorder()
             }
 
-            recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setVideoSource(MediaRecorder.VideoSource.SURFACE)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setOutputFile(pfd.fileDescriptor)
-                setVideoEncodingBitRate(config.bitrateMbps * 1_000_000)
-                setVideoFrameRate(config.fps)
-                setVideoSize(chosenSize.width, chosenSize.height)
-                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioEncodingBitRate(192_000)
-                setAudioSamplingRate(48_000)
-                setOrientationHint(computeJpegOrientation(deviceRotationDeg))
-                prepare()
+            if (useGpuGrading) {
+                val stagingDir = File(context.cacheDir, "aura_staging").apply { mkdirs() }
+                val file = File(stagingDir, "raw_$videoFileName")
+                stagingVideoFile = file
+                videoUri = null
+                videoFileDescriptor = null
+
+                recorder.apply {
+                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                    setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setOutputFile(file.absolutePath)
+                    setVideoEncodingBitRate(config.bitrateMbps * 1_000_000)
+                    setVideoFrameRate(config.fps)
+                    setVideoSize(chosenSize.width, chosenSize.height)
+                    setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioEncodingBitRate(192_000)
+                    setAudioSamplingRate(48_000)
+                    setOrientationHint(computeJpegOrientation(deviceRotationDeg))
+                    prepare()
+                }
+            } else {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, videoFileName)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(
+                            MediaStore.Video.Media.RELATIVE_PATH,
+                            "${Environment.DIRECTORY_DCIM}/AuraStudioShoot/Video"
+                        )
+                        put(MediaStore.Video.Media.IS_PENDING, 1)
+                    }
+                }
+                val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Gagal membuat file video")
+                videoUri = uri
+                stagingVideoFile = null
+                val pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                    ?: throw IllegalStateException("FileDescriptor null")
+                videoFileDescriptor = pfd
+
+                recorder.apply {
+                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                    setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setOutputFile(pfd.fileDescriptor)
+                    setVideoEncodingBitRate(config.bitrateMbps * 1_000_000)
+                    setVideoFrameRate(config.fps)
+                    setVideoSize(chosenSize.width, chosenSize.height)
+                    setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioEncodingBitRate(192_000)
+                    setAudioSamplingRate(48_000)
+                    setOrientationHint(computeJpegOrientation(deviceRotationDeg))
+                    prepare()
+                }
             }
             mediaRecorder = recorder
 
@@ -532,15 +561,54 @@ class Camera2Controller(
         runCatching { videoFileDescriptor?.close() }
         videoFileDescriptor = null
 
+        val staging = stagingVideoFile
+        stagingVideoFile = null
         val uri = videoUri
         videoUri = null
-        if (uri != null) {
+        val presetSnapshot = currentVideoPreset
+        val outName = videoFileName
+
+        if (staging != null) {
+            if (savedOk && staging.exists() && staging.length() > 0L && presetSnapshot != null) {
+                val recipe = StudioRecipe.fromPreset(presetSnapshot)
+                onProcessingState("VIDEO GPU (${presetSnapshot.label}): 0%")
+                saveExecutor.execute {
+                    var lastPct = -1
+                    try {
+                        val res = AuraVideoEngine.masterAndExportToGallery(
+                            context = context,
+                            inputFile = staging,
+                            outputFileName = outName,
+                            recipe = recipe,
+                            onProgress = { progress ->
+                                val pct = (progress * 100f).toInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProcessingState("VIDEO GPU (${presetSnapshot.label}): $pct%")
+                                }
+                            }
+                        )
+                        onProcessingState(null)
+                        res.onSuccess {
+                            onCaptureSaved("VIDEO ${presetSnapshot.label} tersimpan: $outName")
+                        }.onFailure { err ->
+                            onError("GPU grading gagal: ${err.localizedMessage}")
+                        }
+                    } finally {
+                        if (staging.exists()) staging.delete()
+                    }
+                }
+            } else {
+                if (staging.exists()) staging.delete()
+                onError("Rekaman terlalu singkat / gagal disimpan")
+            }
+        } else if (uri != null) {
             if (savedOk) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
                     context.contentResolver.update(uri, values, null, null)
                 }
-                onCaptureSaved("Video tersimpan: $videoFileName")
+                onCaptureSaved("Video tersimpan: $outName")
             } else {
                 context.contentResolver.delete(uri, null, null)
                 onError("Rekaman terlalu singkat / gagal disimpan")
@@ -556,6 +624,8 @@ class Camera2Controller(
         mediaRecorder = null
         runCatching { videoFileDescriptor?.close() }
         videoFileDescriptor = null
+        stagingVideoFile?.let { if (it.exists()) it.delete() }
+        stagingVideoFile = null
         videoUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
         videoUri = null
         cameraDevice?.let { createPreviewSession(it) }
