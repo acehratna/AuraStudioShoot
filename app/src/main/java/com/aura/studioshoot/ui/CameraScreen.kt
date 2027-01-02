@@ -75,6 +75,7 @@ import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
 import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.studio.StudioEditorScreen
+import com.aura.studioshoot.studio.StudioPreset
 import com.aura.studioshoot.studio.StudioWorkflowMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -132,6 +133,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
     var beautyConfig by remember { mutableStateOf(BeautyModeConfig()) }
     var videoConfig by remember { mutableStateOf(VideoModeConfig()) }
+    var videoPreset by remember { mutableStateOf<StudioPreset?>(StudioPreset.CINEMA_TEAL) }
     var isRecording by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
     var countdownSec by remember { mutableIntStateOf(0) }
@@ -272,7 +274,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, workflowMode, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, workflowMode, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setWorkflowMode(workflowMode)
         controller.setProConfig(proConfig)
@@ -280,6 +282,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         controller.setNightConfig(nightConfig)
         controller.setBeautyConfig(beautyConfig)
         controller.setVideoConfig(videoConfig)
+        controller.setVideoPreset(videoPreset)
         val view = textureViewRef ?: return@LaunchedEffect
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val matrix = when {
@@ -645,7 +648,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
                             CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
                             CameraProfile.BEAUTY -> if (compareBefore) " • ORIG" else " • ${beautyConfig.preset.label}"
-                            CameraProfile.CINEMA -> " • ${videoConfig.resolution.label}@${videoConfig.fps} ${videoConfig.bitrateMbps}M"
+                            CameraProfile.CINEMA -> " • ${videoConfig.resolution.label}@${videoConfig.fps} ${videoPreset?.label ?: "RAW"}"
                         }
                         Text(
                             text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
@@ -666,7 +669,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     )
                 }
 
-                // Processing Pill (Night Stacking / Burst / Studio Export)
+                // Processing Pill (Night Stacking / Burst / Studio Export / Video GPU)
                 processingMessage?.let { pMsg ->
                     Box(
                         modifier = Modifier
@@ -1128,6 +1131,31 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 color = AuraCyan
                             ) {
                                 videoConfig = videoConfig.copy(stabilization = !videoConfig.stabilization)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("GRADE", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            StudioChip("OFF", videoPreset == null, TextMuted) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                videoPreset = null
+                            }
+                            listOf(
+                                StudioPreset.CINEMA_TEAL,
+                                StudioPreset.SONY_ALPHA,
+                                StudioPreset.LEICA_M,
+                                StudioPreset.FILM_KODAK,
+                                StudioPreset.NOIR_MONO
+                            ).forEach { preset ->
+                                StudioChip(preset.label, videoPreset == preset, AuraCinema) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    videoPreset = preset
+                                }
                             }
                         }
                     }
