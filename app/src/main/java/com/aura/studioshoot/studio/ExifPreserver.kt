@@ -2,7 +2,6 @@ package com.aura.studioshoot.studio
 
 import android.content.Context
 import android.media.ExifInterface
-import android.os.Build
 import androidx.annotation.Keep
 import java.io.File
 
@@ -38,9 +37,6 @@ object ExifPreserver {
         add(ExifInterface.TAG_GPS_DATESTAMP)
         @Suppress("DEPRECATION")
         add(ExifInterface.TAG_ISO_SPEED_RATINGS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            add(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
-        }
     }
 
     /**
