@@ -18,6 +18,7 @@ import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
@@ -39,10 +40,14 @@ import com.aura.studioshoot.core.BeautyModeConfig
 import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
+import com.aura.studioshoot.core.IspQualityMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.ProCameraConfig
+import com.aura.studioshoot.core.ProHardwareCaps
 import com.aura.studioshoot.core.VideoModeConfig
 import com.aura.studioshoot.core.VividColorConfig
+import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.night.NightStackProcessor
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -52,6 +57,7 @@ import java.util.concurrent.Executor
 class Camera2Controller(
     private val context: Context,
     private val onTelemetry: (CameraTelemetry) -> Unit,
+    private val onHardwareCaps: (ProHardwareCaps) -> Unit,
     private val onCaptureSaved: (String) -> Unit,
     private val onProcessingState: (String?) -> Unit,
     private val onRecordingStateChanged: (Boolean) -> Unit,
@@ -85,6 +91,8 @@ class Camera2Controller(
     @Volatile private var currentNightConfig: NightModeConfig = NightModeConfig()
     @Volatile private var currentBeautyConfig: BeautyModeConfig = BeautyModeConfig()
     @Volatile private var currentVideoConfig: VideoModeConfig = VideoModeConfig()
+    @Volatile private var currentProConfig: ProCameraConfig = ProCameraConfig()
+    private var currentCaps: ProHardwareCaps = ProHardwareCaps()
     private var primaryAperture: Float = 0f
     private var lastRawResult: TotalCaptureResult? = null
     private var lastRawImage: Image? = null
@@ -176,6 +184,9 @@ class Camera2Controller(
 
     fun setProfile(profile: CameraProfile) {
         currentProfile = profile
+        val builder = previewRequestBuilder ?: return
+        applyProControls(builder, isCapture = false)
+        updateRepeatingPreview()
     }
 
     fun setVividConfig(config: VividColorConfig) {
@@ -192,6 +203,82 @@ class Camera2Controller(
 
     fun setVideoConfig(config: VideoModeConfig) {
         currentVideoConfig = config
+    }
+
+    fun setProConfig(config: ProCameraConfig) {
+        currentProConfig = config
+        val builder = previewRequestBuilder ?: return
+        if (!isRecording) {
+            applyProControls(builder, isCapture = false)
+            updateRepeatingPreview()
+        }
+    }
+
+    private fun applyProControls(builder: CaptureRequest.Builder, isCapture: Boolean) {
+        val pro = currentProConfig
+        val useManual = currentProfile == CameraProfile.NATURAL
+
+        // 1. ISP Noise Reduction & Edge Sharpening
+        if (useManual) {
+            val nrMode = when (pro.ispMode) {
+                IspQualityMode.HQ -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                IspQualityMode.FAST -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
+                IspQualityMode.OFF -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
+            }
+            val edgeMode = when (pro.ispMode) {
+                IspQualityMode.HQ -> CameraMetadata.EDGE_MODE_HIGH_QUALITY
+                IspQualityMode.FAST -> CameraMetadata.EDGE_MODE_FAST
+                IspQualityMode.OFF -> CameraMetadata.EDGE_MODE_OFF
+            }
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+            builder.set(CaptureRequest.EDGE_MODE, edgeMode)
+        } else if (isCapture) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        }
+
+        // 2. AE/AF Lock
+        builder.set(CaptureRequest.CONTROL_AE_LOCK, useManual && pro.aeAfLocked)
+
+        // 3. Manual ISO / Shutter Speed (Exposure)
+        if (useManual && (!pro.isoAuto || !pro.shutterAuto) && currentCaps.supportsManualSensor) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            val safeIso = pro.isoValue.coerceIn(currentCaps.minIso, currentCaps.maxIso)
+            val safeShutter = pro.shutterNs.coerceIn(currentCaps.minShutterNs, currentCaps.maxShutterNs)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, safeIso)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, safeShutter)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
+            applyFlashMode(builder, currentFlashMode, isCapture)
+        }
+
+        // 4. Manual Focus
+        if (useManual && !pro.focusAuto && currentCaps.supportsManualFocus) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            builder.set(
+                CaptureRequest.LENS_FOCUS_DISTANCE,
+                pro.focusDistance.coerceIn(0f, currentCaps.maxFocusDistance)
+            )
+        } else {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+
+        // 5. Manual White Balance (Kelvin Presets)
+        if (useManual && pro.wbPreset != WhiteBalancePreset.AUTO) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, gainsForPreset(pro.wbPreset))
+        } else {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        }
+    }
+
+    private fun gainsForPreset(preset: WhiteBalancePreset): RggbChannelVector = when (preset) {
+        WhiteBalancePreset.DAYLIGHT -> RggbChannelVector(1.90f, 1.00f, 1.00f, 1.65f)
+        WhiteBalancePreset.CLOUDY -> RggbChannelVector(2.15f, 1.00f, 1.00f, 1.45f)
+        WhiteBalancePreset.FLUORESCENT -> RggbChannelVector(1.65f, 1.00f, 1.00f, 2.05f)
+        WhiteBalancePreset.TUNGSTEN -> RggbChannelVector(1.30f, 1.00f, 1.00f, 2.55f)
+        WhiteBalancePreset.AUTO -> RggbChannelVector(1.0f, 1.0f, 1.0f, 1.0f)
     }
 
     fun toggleVideoRecording(deviceRotationDeg: Int = 0) {
@@ -396,6 +483,10 @@ class Camera2Controller(
         val array = sensorActiveArray ?: return
         val handler = backgroundHandler ?: return
 
+        if (currentProfile == CameraProfile.NATURAL && (!currentProConfig.focusAuto || currentProConfig.aeAfLocked)) {
+            return
+        }
+
         val focusX = (normalizedX.coerceIn(0f, 1f) * array.width()).toInt()
         val focusY = (normalizedY.coerceIn(0f, 1f) * array.height()).toInt()
         val halfBox = (minOf(array.width(), array.height()) * 0.08f).toInt()
@@ -459,15 +550,11 @@ class Camera2Controller(
             if (captureRaw) rawReader?.surface?.let { builder.addTarget(it) }
 
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
             builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(deviceRotationDeg))
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
 
             applyZoom(builder, currentZoom)
-            applyFlashMode(builder, currentFlashMode, isCapture = true)
+            applyProControls(builder, isCapture = true)
 
             session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
@@ -603,6 +690,23 @@ class Camera2Controller(
             primaryAperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
                 ?.firstOrNull() ?: 0f
 
+            // Baca kemampuan Pro Manual asli perangkat
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES).orEmpty()
+            val supportsManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            currentCaps = ProHardwareCaps(
+                minIso = isoRange?.lower ?: 50,
+                maxIso = (isoRange?.upper ?: 3200).coerceAtMost(12800),
+                minShutterNs = expRange?.lower ?: 250_000L,
+                maxShutterNs = (expRange?.upper ?: 500_000_000L).coerceAtMost(4_000_000_000L),
+                maxFocusDistance = minFocusDist,
+                supportsManualFocus = minFocusDist > 0f,
+                supportsManualSensor = supportsManual
+            )
+            onHardwareCaps(currentCaps)
+
             val maxDigZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
             maxZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: maxDigZoom
@@ -690,10 +794,8 @@ class Camera2Controller(
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
                 set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, currentEvStep)
                 applyZoom(this, currentZoom)
-                applyFlashMode(this, currentFlashMode, isCapture = false)
+                applyProControls(this, isCapture = false)
             }
             previewRequestBuilder = builder
 
@@ -853,7 +955,7 @@ class Camera2Controller(
                 }.getOrDefault(rawBytes)
                 Triple(out, "AURA_BEAUTY", "BEAUTY tersimpan")
             }
-            else -> Triple(rawBytes, "AURA", "Tersimpan")
+            else -> Triple(rawBytes, "AURA_PRO", "PRO tersimpan")
         }
 
         saveJpegBytes(
