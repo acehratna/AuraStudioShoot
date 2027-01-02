@@ -51,12 +51,16 @@ import com.aura.studioshoot.core.CameraProfile
 import com.aura.studioshoot.core.CameraTelemetry
 import com.aura.studioshoot.core.FlashMode
 import com.aura.studioshoot.core.GridMode
+import com.aura.studioshoot.core.IspQualityMode
 import com.aura.studioshoot.core.NightModeConfig
 import com.aura.studioshoot.core.OutputFormat
+import com.aura.studioshoot.core.ProCameraConfig
+import com.aura.studioshoot.core.ProHardwareCaps
 import com.aura.studioshoot.core.VideoModeConfig
 import com.aura.studioshoot.core.VideoResolution
 import com.aura.studioshoot.core.VividColorConfig
 import com.aura.studioshoot.core.VividPreset
+import com.aura.studioshoot.core.WhiteBalancePreset
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -71,12 +75,38 @@ private val AuraCinema = Color(0xFFFF3B5C)
 private val TextPrimary = Color(0xFFF3F6FA)
 private val TextMuted = Color(0xFF9EA7B3)
 
+private val SHUTTER_STOPS_NS = listOf(
+    250_000L,       // 1/4000
+    500_000L,       // 1/2000
+    1_000_000L,     // 1/1000
+    2_000_000L,     // 1/500
+    4_000_000L,     // 1/250
+    8_000_000L,     // 1/125
+    16_666_666L,    // 1/60
+    33_333_333L,    // 1/30
+    66_666_666L,    // 1/15
+    125_000_000L,   // 1/8
+    250_000_000L,   // 1/4
+    500_000_000L,   // 1/2
+    1_000_000_000L  // 1s
+)
+
+private fun formatShutterNs(ns: Long): String {
+    return if (ns >= 1_000_000_000L) {
+        String.format(Locale.US, "%.1fs", ns / 1_000_000_000f)
+    } else {
+        "1/${(1_000_000_000L / ns.coerceAtLeast(1L)).coerceAtLeast(1L)}"
+    }
+}
+
 @Composable
 fun CameraScreen(onOpenProbe: () -> Unit) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
+    var hwCaps by remember { mutableStateOf(ProHardwareCaps()) }
+    var proConfig by remember { mutableStateOf(ProCameraConfig()) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
@@ -85,6 +115,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var isRecording by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
 
+    var showProPanel by remember { mutableStateOf(false) }
     var showVividPanel by remember { mutableStateOf(false) }
     var showNightPanel by remember { mutableStateOf(false) }
     var showBeautyPanel by remember { mutableStateOf(false) }
@@ -108,6 +139,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         Camera2Controller(
             context = context,
             onTelemetry = { t -> telemetry = t },
+            onHardwareCaps = { caps -> hwCaps = caps },
             onCaptureSaved = { msg -> statusMessage = msg },
             onProcessingState = { msg -> processingMessage = msg },
             onRecordingStateChanged = { rec ->
@@ -125,8 +157,9 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
+        controller.setProConfig(proConfig)
         controller.setVividConfig(vividConfig)
         controller.setNightConfig(nightConfig)
         controller.setBeautyConfig(beautyConfig)
@@ -251,6 +284,20 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 }
             }
 
+            if (activeProfile == CameraProfile.NATURAL) {
+                val hasManual = !proConfig.isoAuto || !proConfig.shutterAuto || !proConfig.focusAuto || proConfig.wbPreset != WhiteBalancePreset.AUTO || proConfig.aeAfLocked
+                TopPill(
+                    label = if (proConfig.aeAfLocked) "LOCK" else "PRO",
+                    active = showProPanel || hasManual,
+                    activeColor = if (proConfig.aeAfLocked) AuraAmber else AuraCyan
+                ) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    showProPanel = !showProPanel
+                    showEvSlider = false
+                    showZoomSlider = false
+                }
+            }
+
             if (activeProfile == CameraProfile.VIVID) {
                 TopPill(
                     label = if (compareBefore) "ORIG" else "COLOR",
@@ -297,6 +344,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             ) {
                 showEvSlider = !showEvSlider
                 if (showEvSlider) {
+                    showProPanel = false
                     showVividPanel = false
                     showNightPanel = false
                     showBeautyPanel = false
@@ -352,7 +400,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             }
 
             focusPoint?.let { pt ->
-                FocusReticle(pt, accentColor)
+                FocusReticle(pt, if (proConfig.aeAfLocked) AuraAmber else accentColor)
             }
 
             androidx.compose.animation.AnimatedVisibility(
@@ -392,11 +440,19 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         String.format(Locale.US, "f/%.2f", telemetry.aperture)
                     } else "f/--"
                     val badge = when (activeProfile) {
+                        CameraProfile.NATURAL -> {
+                            val tags = buildList {
+                                if (proConfig.aeAfLocked) add("AE-L")
+                                if (!proConfig.focusAuto) add("MF")
+                                if (proConfig.wbPreset != WhiteBalancePreset.AUTO) add(proConfig.wbPreset.label)
+                                if (proConfig.ispMode == IspQualityMode.OFF) add("NR:OFF")
+                            }
+                            if (tags.isEmpty()) "" else " • ${tags.joinToString(" ")}"
+                        }
                         CameraProfile.VIVID -> if (compareBefore) " • ORIG" else " • ${vividConfig.preset.label}"
                         CameraProfile.NIGHT -> " • NIGHT ${nightConfig.frameCount}F"
                         CameraProfile.BEAUTY -> if (compareBefore) " • ORIG" else " • ${beautyConfig.preset.label}"
                         CameraProfile.CINEMA -> " • ${videoConfig.resolution.label}@${videoConfig.fps} ${videoConfig.bitrateMbps}M"
-                        else -> ""
                     }
                     Text(
                         text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"} • ${telemetry.formattedShutter()} • $apertureText • ${String.format(Locale.US, "%.1fx", currentZoom)}$badge",
@@ -484,6 +540,197 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // PRO Manual Hardware Panel (NATURAL)
+            AnimatedVisibility(visible = activeProfile == CameraProfile.NATURAL && showProPanel) {
+                val safeShutterStops = remember(hwCaps) {
+                    SHUTTER_STOPS_NS.filter { it in hwCaps.minShutterNs..hwCaps.maxShutterNs }
+                        .ifEmpty { listOf(16_666_666L) }
+                }
+                val shutterIdx = safeShutterStops.indexOfFirst { it >= proConfig.shutterNs }
+                    .let { if (it < 0) safeShutterStops.lastIndex else it }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassBg)
+                        .border(0.5.dp, AuraCyan.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    // Header: ISP mode + AE Lock + Reset
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            IspQualityMode.entries.forEach { mode ->
+                                StudioChip(mode.label, proConfig.ispMode == mode, AuraCyan) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    proConfig = proConfig.copy(ispMode = mode)
+                                }
+                            }
+                            StudioChip(
+                                label = if (proConfig.aeAfLocked) "LOCKED" else "LOCK",
+                                selected = proConfig.aeAfLocked,
+                                color = AuraAmber
+                            ) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                proConfig = proConfig.copy(aeAfLocked = !proConfig.aeAfLocked)
+                            }
+                        }
+
+                        Text(
+                            text = "RESET",
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable {
+                                proConfig = ProCameraConfig()
+                            }
+                        )
+                    }
+
+                    // ISO Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(26.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (proConfig.isoAuto) "ISO A" else "ISO",
+                            color = if (proConfig.isoAuto) TextMuted else AuraCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .width(44.dp)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    proConfig = proConfig.copy(isoAuto = !proConfig.isoAuto)
+                                }
+                        )
+                        Slider(
+                            value = proConfig.isoValue.coerceIn(hwCaps.minIso, hwCaps.maxIso).toFloat(),
+                            onValueChange = {
+                                proConfig = proConfig.copy(isoAuto = false, isoValue = (it.toInt() / 10) * 10)
+                            },
+                            valueRange = hwCaps.minIso.toFloat()..hwCaps.maxIso.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = AuraCyan,
+                                activeTrackColor = AuraCyan,
+                                inactiveTrackColor = Color(0x33FFFFFF)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (proConfig.isoAuto) "AUTO" else "${proConfig.isoValue}",
+                            color = TextPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.width(38.dp)
+                        )
+                    }
+
+                    // Shutter Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(26.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (proConfig.shutterAuto) "S AUTO" else "S",
+                            color = if (proConfig.shutterAuto) TextMuted else AuraCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .width(44.dp)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    proConfig = proConfig.copy(shutterAuto = !proConfig.shutterAuto)
+                                }
+                        )
+                        Slider(
+                            value = shutterIdx.toFloat(),
+                            onValueChange = {
+                                val next = safeShutterStops[it.toInt().coerceIn(0, safeShutterStops.lastIndex)]
+                                proConfig = proConfig.copy(shutterAuto = false, shutterNs = next)
+                            },
+                            valueRange = 0f..safeShutterStops.lastIndex.coerceAtLeast(1).toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = AuraCyan,
+                                activeTrackColor = AuraCyan,
+                                inactiveTrackColor = Color(0x33FFFFFF)
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (proConfig.shutterAuto) "AUTO" else formatShutterNs(proConfig.shutterNs),
+                            color = TextPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.width(42.dp)
+                        )
+                    }
+
+                    // Manual Focus Row
+                    if (hwCaps.supportsManualFocus) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(26.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (proConfig.focusAuto) "AF" else "MF",
+                                color = if (proConfig.focusAuto) TextMuted else AuraAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .width(44.dp)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        proConfig = proConfig.copy(focusAuto = !proConfig.focusAuto)
+                                    }
+                            )
+                            Slider(
+                                value = proConfig.focusDistance.coerceIn(0f, hwCaps.maxFocusDistance),
+                                onValueChange = {
+                                    proConfig = proConfig.copy(focusAuto = false, focusDistance = it)
+                                },
+                                valueRange = 0f..hwCaps.maxFocusDistance.coerceAtLeast(0.1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = AuraAmber,
+                                    activeTrackColor = AuraAmber,
+                                    inactiveTrackColor = Color(0x33FFFFFF)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (proConfig.focusAuto) "AUTO" else String.format(Locale.US, "%.1f", proConfig.focusDistance),
+                                color = TextPrimary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.width(38.dp)
+                            )
+                        }
+                    }
+
+                    // White Balance Presets
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("WB", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        WhiteBalancePreset.entries.forEach { preset ->
+                            StudioChip(preset.label, proConfig.wbPreset == preset, AuraCyan) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                proConfig = proConfig.copy(wbPreset = preset)
+                            }
+                        }
+                    }
+                }
+            }
+
             // Vivid Studio Panel
             AnimatedVisibility(visible = activeProfile == CameraProfile.VIVID && showVividPanel) {
                 Column(
@@ -846,12 +1093,16 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             when (profile) {
                                 CameraProfile.NATURAL -> {
-                                    activeProfile = profile
-                                    showVividPanel = false
-                                    showNightPanel = false
-                                    showBeautyPanel = false
-                                    showCinemaPanel = false
-                                    compareBefore = false
+                                    if (activeProfile == CameraProfile.NATURAL) {
+                                        showProPanel = !showProPanel
+                                    } else {
+                                        activeProfile = profile
+                                        showVividPanel = false
+                                        showNightPanel = false
+                                        showBeautyPanel = false
+                                        showCinemaPanel = false
+                                        compareBefore = false
+                                    }
                                 }
                                 CameraProfile.VIVID -> {
                                     if (activeProfile == CameraProfile.VIVID) {
@@ -859,6 +1110,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     } else {
                                         activeProfile = profile
                                         compareBefore = false
+                                        showProPanel = false
                                         showVividPanel = true
                                         showNightPanel = false
                                         showBeautyPanel = false
@@ -871,6 +1123,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     } else {
                                         activeProfile = profile
                                         compareBefore = false
+                                        showProPanel = false
                                         showNightPanel = true
                                         showVividPanel = false
                                         showBeautyPanel = false
@@ -883,6 +1136,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     } else {
                                         activeProfile = profile
                                         compareBefore = false
+                                        showProPanel = false
                                         showBeautyPanel = true
                                         showVividPanel = false
                                         showNightPanel = false
@@ -895,6 +1149,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                     } else {
                                         activeProfile = profile
                                         compareBefore = false
+                                        showProPanel = false
                                         showCinemaPanel = true
                                         showVividPanel = false
                                         showNightPanel = false
