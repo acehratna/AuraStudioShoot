@@ -90,6 +90,7 @@ import com.aura.studioshoot.core.WhiteBalancePreset
 import com.aura.studioshoot.studio.AspectRatioMode
 import com.aura.studioshoot.studio.CameraPrefs
 import com.aura.studioshoot.studio.DslrUltraConfig
+import com.aura.studioshoot.studio.MfnrHdrMode
 import com.aura.studioshoot.studio.SavedDslrSettings
 import com.aura.studioshoot.studio.StudioEditorScreen
 import com.aura.studioshoot.studio.StudioPreset
@@ -160,6 +161,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         )
     }
     var dslrConfig by remember { mutableStateOf(initialPrefs.dslrConfig) }
+    var mfnrHdrMode by remember { mutableStateOf(initialPrefs.mfnrHdrMode) }
     var activeProfile by remember { mutableStateOf(CameraProfile.NATURAL) }
     var vividConfig by remember { mutableStateOf(VividColorConfig()) }
     var nightConfig by remember { mutableStateOf(NightModeConfig()) }
@@ -191,12 +193,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
     var evStep by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    // Thumbnail foto terakhir & Volume Shutter focus requester
     var lastPhotoUri by remember { mutableStateOf<Uri?>(null) }
     var lastPhotoThumb by remember { mutableStateOf<ImageBitmap?>(null) }
     val rootFocusRequester = remember { FocusRequester() }
 
-    // Live Histogram, Digital Spirit Level, Focus Peaking, Zebra, Burst Picker & Studio Workflow
     var histogramBins by remember { mutableStateOf(FloatArray(32)) }
     var horizonRollDeg by remember { mutableFloatStateOf(0f) }
     var pendingBurstFrames by remember { mutableStateOf<List<ByteArray>?>(null) }
@@ -244,15 +244,14 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    // Minta fokus agar tombol Volume Up / Down langsung bisa memotret
     LaunchedEffect(Unit) {
         runCatching { rootFocusRequester.requestFocus() }
     }
 
-    // Simpan otomatis setting DSLR ke SharedPreferences
     LaunchedEffect(
         dslrConfig,
         workflowMode,
+        mfnrHdrMode,
         proConfig.pictureStyle,
         proConfig.showHistogram,
         proConfig.showLevel,
@@ -265,6 +264,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
             SavedDslrSettings(
                 dslrConfig = dslrConfig,
                 workflowMode = workflowMode,
+                mfnrHdrMode = mfnrHdrMode,
                 pictureStyle = proConfig.pictureStyle,
                 gridMode = gridMode,
                 showHistogram = proConfig.showHistogram,
@@ -275,7 +275,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         )
     }
 
-    // Muat thumbnail mini foto terakhir di background thread (anti-OOM)
     LaunchedEffect(lastPhotoUri) {
         val uri = lastPhotoUri ?: return@LaunchedEffect
         val decoded = withContext(Dispatchers.IO) {
@@ -291,7 +290,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    // Accelerometer untuk Digital Horizon Level
     DisposableEffect(context) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val accel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -310,7 +308,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         onDispose { sensorManager.unregisterListener(listener) }
     }
 
-    // OrientationEventListener untuk rotasi foto landscape/portrait yang presisi (0/90/180/270)
     DisposableEffect(context) {
         val listener = object : OrientationEventListener(context) {
             override fun onOrientationChanged(orientation: Int) {
@@ -332,7 +329,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         onDispose { listener.disable() }
     }
 
-    // Sampler Histogram + Focus Peaking + Zebra super ringan (48x36 px tiap 220ms)
     LaunchedEffect(textureViewRef, activeProfile, proConfig.showHistogram, proConfig.showPeaking, proConfig.showZebra) {
         val w = 48
         val h = 36
@@ -403,9 +399,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
         }
     }
 
-    LaunchedEffect(activeProfile, workflowMode, dslrConfig, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
+    LaunchedEffect(activeProfile, workflowMode, mfnrHdrMode, dslrConfig, proConfig, vividConfig, nightConfig, beautyConfig, videoConfig, videoPreset, compareBefore, textureViewRef) {
         controller.setProfile(activeProfile)
         controller.setWorkflowMode(workflowMode)
+        controller.setMfnrHdrMode(mfnrHdrMode)
         controller.setDslrUltraConfig(dslrConfig)
         controller.setProConfig(proConfig)
         controller.setVividConfig(vividConfig)
@@ -570,6 +567,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         proConfig.wbPreset != WhiteBalancePreset.AUTO || proConfig.aeAfLocked ||
                         proConfig.pictureStyle != PictureStyle.STANDARD ||
                         proConfig.driveMode != DriveMode.SINGLE ||
+                        mfnrHdrMode != MfnrHdrMode.OFF ||
                         dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4
                     TopPill(
                         label = if (proConfig.aeAfLocked) "LOCK" else "DSLR",
@@ -680,7 +678,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                 )
 
-                // Exact Aspect Ratio Frame Mask (termasuk FULL 9:20, tanpa merusak buffer TextureView)
                 if (activeProfile == CameraProfile.NATURAL &&
                     dslrConfig.aspectRatio != AspectRatioMode.RATIO_3_4
                 ) {
@@ -691,7 +688,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     GridOverlay(gridMode)
                 }
 
-                // Focus Peaking & Zebra Stripes Overlay
                 if (activeProfile == CameraProfile.NATURAL && (proConfig.showPeaking || proConfig.showZebra)) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         if (proConfig.showZebra) {
@@ -715,12 +711,10 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                 }
 
-                // Digital Spirit Level (Horizon)
                 if (activeProfile == CameraProfile.NATURAL && proConfig.showLevel) {
                     HorizonLevelOverlay(horizonRollDeg)
                 }
 
-                // Spot / Center Metering Indicator
                 if (activeProfile == CameraProfile.NATURAL && proConfig.meteringMode != MeteringMode.MATRIX) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val r = if (proConfig.meteringMode == MeteringMode.SPOT) 18.dp.toPx() else 52.dp.toPx()
@@ -749,7 +743,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     )
                 }
 
-                // Timer Countdown Besar
                 if (countdownSec > 0) {
                     Box(modifier = Modifier.align(Alignment.Center)) {
                         Text(
@@ -790,6 +783,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             CameraProfile.NATURAL -> {
                                 val tags = buildList {
                                     add(workflowMode.label)
+                                    if (mfnrHdrMode != MfnrHdrMode.OFF) add(mfnrHdrMode.label)
                                     if (dslrConfig.enabled) add("ULTRA")
                                     add(dslrConfig.aspectRatio.label)
                                     if (proConfig.aeAfLocked) add("AE-L")
@@ -816,7 +810,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                 }
 
-                // Live Luminance Histogram (Pojok Kiri Bawah)
                 if (activeProfile == CameraProfile.NATURAL && proConfig.showHistogram) {
                     HistogramOverlay(
                         bins = histogramBins,
@@ -826,7 +819,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     )
                 }
 
-                // Processing Pill (Night Stacking / Burst / Studio Export / Video GPU)
                 processingMessage?.let { pMsg ->
                     Box(
                         modifier = Modifier
@@ -845,7 +837,6 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                     }
                 }
 
-                // Before / After quick pill (VIVID & BEAUTY)
                 if (activeProfile == CameraProfile.VIVID || activeProfile == CameraProfile.BEAUTY) {
                     val labelText = if (compareBefore) {
                         "BEFORE"
@@ -957,17 +948,30 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                                 modifier = Modifier.clickable {
                                     proConfig = ProCameraConfig()
                                     dslrConfig = DslrUltraConfig()
+                                    mfnrHdrMode = MfnrHdrMode.OFF
                                     showDslrTune = false
                                 }
                             )
                         }
 
-                        // Baris Bingkai (Aspect Ratio Lengkap) + Toggle DSLR ULTRA + TUNE
+                        // Baris 3-Frame Fusion (OFF / MFNR / HDR) + Bingkai + ULTRA + TUNE
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Text("3F", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            MfnrHdrMode.entries.forEach { m ->
+                                StudioChip(
+                                    label = m.label,
+                                    selected = mfnrHdrMode == m,
+                                    color = if (m == MfnrHdrMode.HDR) AuraAmber else AuraCyan
+                                ) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    mfnrHdrMode = m
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
                             Text("FRM", color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             AspectRatioMode.entries.forEach { mode ->
                                 StudioChip(mode.label, dslrConfig.aspectRatio == mode, AuraGreen) {
@@ -1114,7 +1118,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             }
                         }
 
-                        // White Balance Presets (HAL Akurat)
+                        // White Balance Presets
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1150,7 +1154,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                             }
                         }
 
-                        // Drive Mode Sony (Single / Burst / AEB) + Focus Peaking + Zebra
+                        // Drive Mode + Focus Peaking + Zebra
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1626,6 +1630,7 @@ fun CameraScreen(onOpenProbe: () -> Unit) {
                         activeProfile == CameraProfile.VIVID -> AuraVivid
                         activeProfile == CameraProfile.NIGHT -> AuraAmber
                         activeProfile == CameraProfile.BEAUTY -> AuraBeauty
+                        activeProfile == CameraProfile.NATURAL && mfnrHdrMode == MfnrHdrMode.HDR -> AuraAmber
                         else -> Color.White
                     }
                     Box(
@@ -1705,7 +1710,6 @@ private fun AspectRatioMaskOverlay(mode: AspectRatioMode) {
         val stroke = 1.dp.toPx()
 
         if (targetRatio > viewRatio) {
-            // Letterbox atas & bawah (1:1, 4:5, 16:9, 2.39:1)
             val activeH = size.width / targetRatio
             val barH = ((size.height - activeH) / 2f).coerceAtLeast(0f)
             drawRect(maskColor, Offset.Zero, Size(size.width, barH))
@@ -1713,7 +1717,6 @@ private fun AspectRatioMaskOverlay(mode: AspectRatioMode) {
             drawLine(lineColor, Offset(0f, barH), Offset(size.width, barH), stroke)
             drawLine(lineColor, Offset(0f, size.height - barH), Offset(size.width, size.height - barH), stroke)
         } else {
-            // Pillarbox kiri & kanan (9:16, FULL 9:20)
             val activeW = size.height * targetRatio
             val barW = ((size.width - activeW) / 2f).coerceAtLeast(0f)
             drawRect(maskColor, Offset.Zero, Size(barW, size.height))
@@ -1739,8 +1742,8 @@ private fun HistogramOverlay(bins: FloatArray, modifier: Modifier = Modifier) {
             bins.forEachIndexed { idx, v ->
                 val h = (v * size.height).coerceAtLeast(1f)
                 val barColor = when {
-                    idx == 0 && v > 0.35f -> Color(0xFF4FC3F7) // Shadow clip warning
-                    idx == bins.lastIndex && v > 0.35f -> Color(0xFFFF5252) // Highlight clip warning
+                    idx == 0 && v > 0.35f -> Color(0xFF4FC3F7)
+                    idx == bins.lastIndex && v > 0.35f -> Color(0xFFFF5252)
                     else -> Color(0xCCFFFFFF)
                 }
                 drawRect(
@@ -1761,10 +1764,8 @@ private fun HorizonLevelOverlay(rollDeg: Float) {
         val cx = size.width / 2f
         val cy = size.height / 2f
         val half = 48.dp.toPx()
-        // Garis acuan tetap di kiri/kanan
         drawLine(Color.White.copy(alpha = 0.35f), Offset(cx - half - 22.dp.toPx(), cy), Offset(cx - half - 6.dp.toPx(), cy), 1.4.dp.toPx())
         drawLine(Color.White.copy(alpha = 0.35f), Offset(cx + half + 6.dp.toPx(), cy), Offset(cx + half + 22.dp.toPx(), cy), 1.4.dp.toPx())
-        // Garis horizon berputar mengikuti HP
         rotate(degrees = -rollDeg.coerceIn(-45f, 45f), pivot = Offset(cx, cy)) {
             drawLine(color, Offset(cx - half, cy), Offset(cx + half, cy), if (isLevel) 2.2.dp.toPx() else 1.4.dp.toPx())
         }
